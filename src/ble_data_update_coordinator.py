@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import asyncio
+import time
 
 from dataclasses import dataclass
 from datetime import timedelta, datetime
@@ -11,10 +12,12 @@ from typing import Callable, Protocol
 
 from bleak.backends.device import BLEDevice
 from bleak import BleakClient
+from bleak.exc import BleakError
 from bleak_retry_connector import establish_connection, BleakClientWithServiceCache
 
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .gatt import Gatt, Characteristic, Property, ReadAction
 
@@ -23,6 +26,39 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_AFTER_WRITE_INTERVAL = timedelta(seconds=5)
 DEFAULT_AFTER_NOTIFICATION_INTERVAL = timedelta(seconds=5)
 DEFAULT_UPDATE_INTERVAL = timedelta(seconds=1)
+
+# Nothing is polled on a steady interval (every characteristic is either read
+# once or subscribed to), so an established link is otherwise never exercised
+# and a dead one would go unnoticed, leaving the entities frozen on their last
+# value. Re-read the subscribed characteristics this often: a failure exposes
+# the dead link, and a success picks up any notification that got lost.
+LINK_CHECK_INTERVAL = timedelta(seconds=60)
+
+# A read on a dead link normally fails right away, this is only so a read that
+# hangs cannot stall polling forever.
+LINK_CHECK_TIMEOUT = timedelta(seconds=15)
+
+# Likewise for disconnecting a client that already failed.
+DISCONNECT_TIMEOUT = timedelta(seconds=10)
+
+# What a broken Bluetooth link raises (every bleak_retry_connector error is a
+# BleakError). These are expected whenever the device or the proxy goes away,
+# unlike any other exception, which is a bug worth a traceback.
+_CONNECTION_ERRORS = (BleakError, TimeoutError, EOFError, BrokenPipeError)
+
+
+def _is_connection_error(err: BaseException) -> bool:
+    """Whether the error (or every error in a TaskGroup's group) is a broken link."""
+    if isinstance(err, BaseExceptionGroup):
+        return all(_is_connection_error(inner) for inner in err.exceptions)
+    return isinstance(err, _CONNECTION_ERRORS)
+
+
+def _describe_error(err: BaseException) -> str:
+    """A one line description, digging the first real error out of a TaskGroup's group."""
+    while isinstance(err, BaseExceptionGroup) and err.exceptions:
+        err = err.exceptions[0]
+    return str(err) or type(err).__name__
 
 
 class _GattReadResult(Protocol):
@@ -71,14 +107,25 @@ async def _write_gatt(
 
 
 async def _read_gatt(
-    client: BleakClient, characteristic: Characteristic, handler: Callable
+    client: BleakClient,
+    characteristic: Characteristic,
+    handler: Callable,
+    quiet: bool = False,
 ) -> _GattReadResult:
-    """Send the client a read gatt request for the characteristic."""
+    """Send the client a read gatt request for the characteristic.
+
+    Quiet reads (the routine link check) log at debug rather than info.
+    """
 
     bytez = await client.read_gatt_char(characteristic.uuid)
-    _LOGGER.info("For GATT uuid %s, got bytes %s", characteristic.uuid, bytez)
+    _LOGGER.log(
+        logging.DEBUG if quiet else logging.INFO,
+        "For GATT uuid %s, got bytes %s",
+        characteristic.uuid,
+        bytez,
+    )
     transformed_result = characteristic.read_transform(bytez)
-    await handler(transformed_result)
+    await handler(transformed_result, quiet=quiet)
 
 
 async def _setup_notification_subscriptions(
@@ -117,10 +164,22 @@ class BleDataUpdateCoordinator:
         self._client_lock = asyncio.Lock()
         self._client = None
 
+        # Whether the current client has its notifications subscribed and the
+        # initial reads done. A client that is merely connected is not enough.
+        self._setup_complete = False
+        # When the link last proved it works (time.monotonic), see _check_link.
+        self._link_checked_at = 0.0
+        # Set on unload, so a request still in flight cannot reconnect and
+        # leave behind a connection nothing will ever close.
+        self._closed = False
+
         self.update_interval = DEFAULT_UPDATE_INTERVAL
 
     async def _consume_result(
-        self, result: _GattReadResult, is_from_notification: bool = False
+        self,
+        result: _GattReadResult,
+        is_from_notification: bool = False,
+        quiet: bool = False,
     ) -> None:
         """Add new incoming data to our current results."""
 
@@ -131,7 +190,8 @@ class BleDataUpdateCoordinator:
             )
             return
 
-        _LOGGER.info(
+        _LOGGER.log(
+            logging.DEBUG if quiet else logging.INFO,
             "Updating gatt results with (%s): %s",
             result,
             "notification" if is_from_notification else "poll",
@@ -152,32 +212,76 @@ class BleDataUpdateCoordinator:
             self._ble_device = ble_device
         return self._ble_device
 
-    def _on_disconnect(self, _client: BleakClient) -> None:
+    def _log_failure(self, message: str, err: BaseException) -> None:
+        """Log a failed request, with a traceback only when it is not just a broken link.
+
+        A broken link is reported once by whoever called us (Home Assistant
+        logs the UpdateFailed that poll raises, the write loop logs its own
+        warning), so here it only goes to debug.
+        """
+        if _is_connection_error(err):
+            _LOGGER.debug(
+                "%s %s: %s", message, self._ble_device.address, _describe_error(err)
+            )
+        else:
+            _LOGGER.exception("%s %s", message, self._ble_device.address)
+
+    def _on_disconnect(self, client: BleakClient) -> None:
         """Bleak calls this synchronously, so schedule the async clear."""
+        if client is not self._client:
+            # A client that was already replaced or dropped. Clearing now
+            # would wipe the data the current client has read, and nothing
+            # would read it again.
+            return
+        self._setup_complete = False
         self._hass.async_create_task(self.force_data_clear())
 
-    async def _drop_client(self) -> None:
+    async def _drop_client(self, client: BleakClient | None) -> None:
         """Forget a client that failed, so the next call reconnects instead of reusing it.
 
         When the proxy's API connection dies, the client can keep reporting
         is_connected while every request fails with "Not connected".
+
+        Takes the client that failed, since polling and the write loop share
+        the connection: by the time one of them reports a failure, the other
+        may already have replaced the client, and the replacement (and the
+        data it has read) must be left alone.
         """
+        if client is None:
+            return
+
         async with self._client_lock:
-            client, self._client = self._client, None
-        if client:
-            try:
+            if self._client is client:
+                self._client = None
+                self._setup_complete = False
+                # Before the disconnect below, which can be slow, so this
+                # can never clear data read by the next client.
+                await self.force_data_clear()
+
+        try:
+            async with asyncio.timeout(DISCONNECT_TIMEOUT.total_seconds()):
                 await client.disconnect()
-            except Exception:  # The link is already broken, nothing more to do.
-                _LOGGER.debug(
-                    "Ignoring error disconnecting from device %s",
-                    self._ble_device.address,
-                    exc_info=True,
-                )
-        await self.force_data_clear()
+        except Exception:  # The link is already broken, nothing more to do.
+            _LOGGER.debug(
+                "Ignoring error disconnecting from device %s",
+                self._ble_device.address,
+                exc_info=True,
+            )
 
     async def _make_client(self) -> BleakClient:
         async with self._client_lock:
+            if self._closed:
+                raise BleakError(
+                    f"The connection to {self._ble_device.address} was shut down"
+                )
             if not self._is_connected():
+                self._setup_complete = False
+                if self._client is not None:
+                    # Replacing a client that disconnected. Its disconnect
+                    # callback normally cleared the data already, but make
+                    # sure nothing it read outlives it.
+                    self._client = None
+                    await self.force_data_clear()
                 try:
                     self._client = await establish_connection(
                         client_class = BleakClientWithServiceCache,
@@ -186,25 +290,33 @@ class BleDataUpdateCoordinator:
                         disconnected_callback = self._on_disconnect,
                         ble_device_callback = self._latest_ble_device,
                     )
-                except:
+                except Exception as err:
                     await self.force_data_clear()
-                    _LOGGER.exception(
-                        "Failed to setup ble client for device %s",
-                        self._ble_device.address,
-                    )
+                    self._log_failure("Failed to setup ble client for device", err)
                     raise
-        # Outside of the client_lock is okay!
-        return self._client
+            # Read under the lock, so this is never a client being replaced.
+            return self._client
+
+    def _subscribed_characteristics(self) -> list[Characteristic]:
+        """Characteristics we get notifications for, and can also read directly."""
+        return [
+            characteristic
+            for service in self._gatt.services
+            for characteristic in service.characteristics
+            if Property.READ in characteristic.properties
+            and characteristic.read_action == ReadAction.SUBSCRIBE
+        ]
 
     @callback
     async def setup(self) -> None:
         """Initialize a client and establish subscriptions."""
-        if self._is_connected():
+        if self._is_connected() and self._setup_complete:
             return
 
-        await self.force_data_update()
-
         client = await self._make_client()
+
+        # After connecting, which clears the data of a client it replaces.
+        await self.force_data_update()
 
         # These are characteristics that we cannot read directly,
         # instead we get notifications whenever their value changes.
@@ -215,19 +327,6 @@ class BleDataUpdateCoordinator:
                 if Property.NOTIFY in characteristic.properties
                 and characteristic.read_action == ReadAction.SUBSCRIBE
             ]
-        try:
-            async with asyncio.TaskGroup() as group:
-                for characteristic in notification_gatt_characteristics:
-                    group.create_task(
-                        _setup_notification_subscriptions(
-                            client, characteristic, self._consume_result
-                        )
-                    )
-        except:
-            _LOGGER.exception(
-                "Failed to setup notifications for device %s", self._ble_device.address
-            )
-            raise
 
         # These are characteristics that we are expected to read just once
         # when we first connect to the device. Subscribed characteristics are
@@ -240,24 +339,104 @@ class BleDataUpdateCoordinator:
                 and characteristic.read_action
                 in (ReadAction.INDEX, ReadAction.SUBSCRIBE)
             ]
+
+        step = "Failed to setup notifications for device"
         try:
+            async with asyncio.TaskGroup() as group:
+                for characteristic in notification_gatt_characteristics:
+                    group.create_task(
+                        _setup_notification_subscriptions(
+                            client, characteristic, self._consume_result
+                        )
+                    )
+
+            step = "Failed to index device"
             async with asyncio.TaskGroup() as group:
                 for characteristic in index_gatt_characteristics:
                     group.create_task(
                         _read_gatt(client, characteristic, self._consume_result)
                     )
-        except:
-            _LOGGER.exception("Failed to index device %s", self._ble_device.address)
+        except BaseException as err:
+            if isinstance(err, Exception):
+                self._log_failure(step, err)
+            # Never keep a half set up client (also when cancelled part way).
+            # It still counts as connected, so it would be reused as is,
+            # without its notifications, and the entities would silently
+            # stop updating until a reload.
+            await self._drop_client(client)
             raise
+
+        if client is not self._client:
+            # The write loop dropped it meanwhile, start over on the next poll.
+            raise BleakError(
+                f"The connection to {self._ble_device.address} was replaced during setup"
+            )
+
+        self._setup_complete = True
+        self._link_checked_at = time.monotonic()
+
+    async def _check_link(self, client: BleakClient) -> None:
+        """Every so often, prove the link still works by re-reading the subscribed state.
+
+        When the proxy's connection to Home Assistant dies, the client can
+        keep reporting is_connected while no notification will ever arrive
+        again. Nothing else reads from an established link, so this is what
+        notices, and reconnects.
+        """
+
+        if time.monotonic() - self._link_checked_at < LINK_CHECK_INTERVAL.total_seconds():
+            return
+
+        try:
+            async with asyncio.timeout(LINK_CHECK_TIMEOUT.total_seconds()):
+                async with asyncio.TaskGroup() as group:
+                    for characteristic in self._subscribed_characteristics():
+                        group.create_task(
+                            _read_gatt(
+                                client, characteristic, self._consume_result, quiet=True
+                            )
+                        )
+        except Exception as err:
+            if not _is_connection_error(err):
+                self._log_failure("Failed to check the link to device", err)
+                await self._drop_client(client)
+                raise
+            _LOGGER.warning(
+                "The connection to device %s stopped responding, reconnecting: %s",
+                self._ble_device.address,
+                _describe_error(err),
+            )
+            await self._drop_client(client)
+            await self.setup()
+            return
+
+        self._link_checked_at = time.monotonic()
 
     @callback
     async def poll(self) -> dict[str, any]:
-        """Poll the device."""
+        """Poll the device.
+
+        Raises UpdateFailed when the Bluetooth link is down, which is how a
+        DataUpdateCoordinator expects to be told the device is unavailable.
+        Home Assistant then logs one line, and one more on recovery, instead
+        of an "Unexpected error" with a traceback on every failed attempt.
+        """
+        try:
+            return await self._poll()
+        except Exception as err:
+            if _is_connection_error(err):
+                raise UpdateFailed(
+                    f"Bluetooth connection to {self._ble_device.address} failed: "
+                    f"{_describe_error(err)}"
+                ) from err
+            raise
+
+    async def _poll(self) -> dict[str, any]:
         _LOGGER.debug("Polling for new data for device %s", self._ble_device.address)
 
-        if not self._is_connected():
-            # At some point we lost connection, so re-setup our notifications
-            await self.setup()
+        # Does nothing unless we lost connection at some point (or a write
+        # reconnected without setting up), then it re-does our notifications.
+        await self.setup()
 
         client = await self._make_client()
 
@@ -276,10 +455,12 @@ class BleDataUpdateCoordinator:
                     group.create_task(
                         _read_gatt(client, characteristic, self._consume_result)
                     )
-        except:
-            _LOGGER.exception("Failed to poll device %s", self._ble_device.address)
-            await self._drop_client()
+        except Exception as err:
+            self._log_failure("Failed to poll device", err)
+            await self._drop_client(client)
             raise
+
+        await self._check_link(client)
 
         async with self._results_lock:
             return self._results.copy()
@@ -309,11 +490,9 @@ class BleDataUpdateCoordinator:
                     # must be processed in order and synchronously.
 
                     await _write_gatt(client, characteristic, bytez)
-        except:
-            _LOGGER.exception(
-                "Failed to write data to device %s", self._ble_device.address
-            )
-            await self._drop_client()
+        except Exception as err:
+            self._log_failure("Failed to write data to device", err)
+            await self._drop_client(client)
             raise
 
     async def read(self, uuid: str) -> any:
@@ -328,11 +507,9 @@ class BleDataUpdateCoordinator:
         client = await self._make_client()
         try:
             bytez = await client.read_gatt_char(uuid)
-        except:
-            _LOGGER.exception(
-                "Failed to read data from device %s", self._ble_device.address
-            )
-            await self._drop_client()
+        except Exception as err:
+            self._log_failure("Failed to read data from device", err)
+            await self._drop_client(client)
             raise
 
         _LOGGER.info("For GATT uuid %s, got bytes %s", uuid, bytez)
@@ -353,7 +530,10 @@ class BleDataUpdateCoordinator:
 
     async def shutdown(self) -> None:
         """Stop all clients and shutdown bluetooth connections."""
+        self._closed = True
         async with self._client_lock:
-            if self._client and self._client.is_connected:
-                await self._client.disconnect()
+            client, self._client = self._client, None
+            self._setup_complete = False
+        if client and client.is_connected:
+            await client.disconnect()
         await self.force_data_clear()

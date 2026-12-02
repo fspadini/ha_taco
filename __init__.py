@@ -60,8 +60,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: TacoConfigEntry) -> bool
         hass,
         _LOGGER,
         name=DOMAIN,
+        # No setup_method, poll sets the connection up itself whenever needed,
+        # and reports a broken link the way the coordinator expects.
         update_method=ble_coordinator.poll,
-        setup_method=ble_coordinator.setup,
         update_interval=ble_coordinator.update_interval,
         always_update=False,
     )
