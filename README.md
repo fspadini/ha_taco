@@ -79,7 +79,7 @@ scp -r root@192.168.1.24:/root/config/custom_components/ha_taco/* /home/kobaj/wi
 
 #### Tests
 
-The Bluetooth connection handling has tests that run against a fake BLE client, so they need neither a Taco nor a running Home Assistant:
+The Bluetooth connection handling, and setting up and unloading the config entry, have tests that run against a fake BLE client, so they need neither a Taco nor a running Home Assistant:
 
 ```
 python3 -m venv .venv

@@ -107,7 +107,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TacoConfigEntry) -> bool
 async def async_unload_entry(hass: HomeAssistant, entry: TacoConfigEntry) -> bool:
     """Unload a config entry."""
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        # The entry stays loaded, so it has to keep working.
+        # Home Assistant marks the entry as failed to unload, and its
+        # entities may still be there. Leave everything running for them.
         return False
 
     entry.runtime_data.remove_listeners()

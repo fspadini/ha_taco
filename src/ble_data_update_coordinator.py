@@ -40,7 +40,7 @@ LINK_CHECK_INTERVAL = timedelta(seconds=60)
 LINK_CHECK_TIMEOUT = timedelta(seconds=15)
 
 # Likewise for disconnecting a client that already failed.
-DISCONNECT_TIMEOUT = timedelta(seconds=10)
+DISCONNECT_TIMEOUT = timedelta(seconds=5)
 
 # And for subscribing and the initial reads on a fresh connection.
 SETUP_TIMEOUT = timedelta(seconds=30)
@@ -82,7 +82,30 @@ def _contains_error(err: BaseException, kind: type | tuple[type, ...]) -> bool:
     return isinstance(err, kind)
 
 
-def _describe_error(err: BaseException) -> str:
+class NotConnectedError(BleakError):
+    """There is no connection to the device: it could not be made, or it is gone.
+
+    As opposed to a request that failed on a connection that is still up,
+    where the device may well have received it.
+    """
+
+
+async def _request(client: BleakClient, request) -> any:
+    """Await a request to the device, telling a dropped link from a missing characteristic.
+
+    When the link drops, the client forgets the device's services, and the
+    next request fails with "characteristic not found" before it gets as far
+    as noticing it is not connected. That is the link, not the device.
+    """
+    try:
+        return await request
+    except BleakCharacteristicNotFoundError as err:
+        if client.is_connected:
+            raise
+        raise NotConnectedError(f"Not connected ({err})") from err
+
+
+def describe_error(err: BaseException) -> str:
     """A one line description, digging the first real error out of a TaskGroup's group."""
     while isinstance(err, BaseExceptionGroup) and err.exceptions:
         err = err.exceptions[0]
@@ -130,7 +153,7 @@ async def _write_gatt(
 
     # Data might contain passwords
     _LOGGER.info("Writing data (hidden) out to GATT uuid %s", characteristic.uuid)
-    await client.write_gatt_char(characteristic.uuid, bytez)
+    await _request(client, client.write_gatt_char(characteristic.uuid, bytez))
     await asyncio.sleep(0.1)  # 100 milliseconds
 
 
@@ -145,7 +168,7 @@ async def _read_gatt(
     Quiet reads (the routine link check) log at debug rather than info.
     """
 
-    bytez = await client.read_gatt_char(characteristic.uuid)
+    bytez = await _request(client, client.read_gatt_char(characteristic.uuid))
     _LOGGER.log(
         logging.DEBUG if quiet else logging.INFO,
         "For GATT uuid %s, got bytes %s",
@@ -173,7 +196,9 @@ async def _setup_notification_subscriptions(
                 "Failed to handle a notification for GATT uuid %s", characteristic.uuid
             )
 
-    await client.start_notify(characteristic.uuid, handle_notification)
+    await _request(
+        client, client.start_notify(characteristic.uuid, handle_notification)
+    )
 
 
 class BleDataUpdateCoordinator:
@@ -193,7 +218,6 @@ class BleDataUpdateCoordinator:
         self._ble_device = ble_device
         self._gatt = gatt
 
-        self._results_lock = asyncio.Lock()
         self._results = {}
 
         self._client_lock = asyncio.Lock()
@@ -268,8 +292,7 @@ class BleDataUpdateCoordinator:
             )
             return
 
-        async with self._results_lock:
-            self._results[result.key] = result.value
+        self._results[result.key] = result.value
 
     def _is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected
@@ -292,7 +315,7 @@ class BleDataUpdateCoordinator:
         """
         if is_connection_error(err):
             _LOGGER.debug(
-                "%s %s: %s", message, self._ble_device.address, _describe_error(err)
+                "%s %s: %s", message, self._ble_device.address, describe_error(err)
             )
         else:
             _LOGGER.exception("%s %s", message, self._ble_device.address)
@@ -322,14 +345,39 @@ class BleDataUpdateCoordinator:
             return
 
         async with self._client_lock:
-            if self._client is client:
-                self._client = None
-                self._setup_complete = False
-                # Before the disconnect below, which can be slow, so this
-                # can never clear data read by the next client.
-                await self.force_data_clear()
+            if self._client is not client:
+                # Already dropped or replaced, and with that already asked to
+                # disconnect (or it was disconnected to begin with). Asking
+                # again is not just pointless: a disconnect goes by the
+                # device's address, so it would take down the connection
+                # that replaced this one.
+                return
+            self._client = None
+            self._setup_complete = False
+            # Before the disconnect below, which can be slow, so this
+            # can never clear data read by the next client.
+            await self.force_data_clear()
 
         await self._disconnect(client)
+
+    async def _forget_stale_services(self, client: BleakClient, err: BaseException) -> bool:
+        """If a characteristic was missing, clear the cached services, returns whether it did.
+
+        The services Home Assistant cached for this device may be out of
+        date (a firmware update, say). The next connection then discovers
+        them afresh, so the caller should drop the client.
+        """
+        if not _contains_error(err, BleakCharacteristicNotFoundError):
+            return False
+        try:
+            await client.clear_cache()
+        except Exception:
+            _LOGGER.debug(
+                "Could not clear the service cache of device %s",
+                self._ble_device.address,
+                exc_info=True,
+            )
+        return True
 
     @property
     def is_closed(self) -> bool:
@@ -369,7 +417,7 @@ class BleDataUpdateCoordinator:
     async def _make_client(self) -> BleakClient:
         async with self._client_lock:
             if self._closed:
-                raise BleakError(
+                raise NotConnectedError(
                     f"The connection to {self._ble_device.address} was shut down"
                 )
             if not self._is_connected():
@@ -393,18 +441,26 @@ class BleDataUpdateCoordinator:
                 try:
                     self._client = await self._connect_task
                 except asyncio.CancelledError:
-                    if not self._closed or asyncio.current_task().cancelling():
-                        # We are the one being cancelled, take the connect with us.
-                        self._connect_task.cancel()
+                    task = self._connect_task
+                    if asyncio.current_task().cancelling():
+                        # We are the one being cancelled (which cancels the
+                        # connect too). If the connect had just finished,
+                        # keep the client so that it can still be closed.
+                        if task.done() and not task.cancelled() and not task.exception():
+                            self._client = task.result()
                         raise
-                    # Shutdown cancelled the connect, not us, so our caller
-                    # gets an ordinary error rather than a stray cancellation.
-                    raise BleakError(
-                        f"The connection to {self._ble_device.address} was shut down"
+                    # The connect was cancelled, not us: by shutdown, or by
+                    # something inside it. Our caller gets an ordinary error
+                    # rather than a stray cancellation.
+                    reason = "was shut down" if self._closed else "was cancelled"
+                    raise NotConnectedError(
+                        f"Connecting to {self._ble_device.address} {reason}"
                     ) from None
                 except Exception as err:
                     await self.force_data_clear()
                     self._log_failure("Failed to setup ble client for device", err)
+                    if is_connection_error(err):
+                        raise NotConnectedError(describe_error(err)) from err
                     raise
                 finally:
                     self._connect_task = None
@@ -490,18 +546,7 @@ class BleDataUpdateCoordinator:
                     MAX_SETUP_RETRY_DELAY.total_seconds(),
                 )
                 self._setup_retry_at = time.monotonic() + self._setup_retry_delay
-                if _contains_error(err, BleakCharacteristicNotFoundError):
-                    # The services Home Assistant cached for this device may
-                    # be out of date (a firmware update, say). Forget them so
-                    # the next connection discovers them afresh.
-                    try:
-                        await client.clear_cache()
-                    except Exception:
-                        _LOGGER.debug(
-                            "Could not clear the service cache of device %s",
-                            self._ble_device.address,
-                            exc_info=True,
-                        )
+                await self._forget_stale_services(client, err)
             # Never keep a half set up client (also when cancelled part way).
             # It still counts as connected, so it would be reused as is,
             # without its notifications, and the entities would silently
@@ -551,14 +596,23 @@ class BleDataUpdateCoordinator:
                             _read_gatt(client, characteristic, handler, quiet=True)
                         )
         except Exception as err:
+            if self._closed:
+                # Unloaded under us, which is why the reads failed.
+                raise NotConnectedError(
+                    f"The connection to {self._ble_device.address} was shut down"
+                ) from err
             if not is_connection_error(err):
-                # A bug rather than a dead link, Home Assistant logs it.
-                await self._drop_client(client)
+                # A bug rather than a dead link, Home Assistant logs it. The
+                # link did answer, so only reconnect if that can help, and
+                # don't run into the same bug again on every poll.
+                self._link_checked_at = time.monotonic()
+                if await self._forget_stale_services(client, err):
+                    await self._drop_client(client)
                 raise
             _LOGGER.warning(
                 "The connection to device %s stopped responding, reconnecting: %s",
                 self._ble_device.address,
-                _describe_error(err),
+                describe_error(err),
             )
             await self._drop_client(client)
             return await self.setup()
@@ -577,10 +631,14 @@ class BleDataUpdateCoordinator:
         try:
             return await self._poll()
         except Exception as err:
+            if is_connection_error(err) and self._closed:
+                # Unloaded while this poll was under way. Nobody is listening
+                # anymore, and it is not a failure worth an error in the log.
+                return {}
             if is_connection_error(err):
                 raise UpdateFailed(
                     f"Bluetooth connection to {self._ble_device.address} failed: "
-                    f"{_describe_error(err)}"
+                    f"{describe_error(err)}"
                 ) from err
             raise
 
@@ -621,8 +679,7 @@ class BleDataUpdateCoordinator:
                 f"The connection to {self._ble_device.address} was lost during the poll"
             )
 
-        async with self._results_lock:
-            return self._results.copy()
+        return self._results.copy()
 
     async def write(self, actions: list[_GattWriteRequest]) -> None:
         """Write to the device."""
@@ -650,12 +707,27 @@ class BleDataUpdateCoordinator:
                     async with asyncio.timeout(REQUEST_TIMEOUT.total_seconds()):
                         await _write_gatt(client, characteristic, bytez)
         except Exception as err:
-            self._log_failure("Failed to write data to device", err)
-            if is_connection_error(err):
-                # Only a failed request says anything about the link. A bug
-                # in a transform, say, is no reason to disconnect.
-                await self._drop_client(client)
+            await self._after_request_failure("Failed to write data to device", client, err)
             raise
+
+    async def _after_request_failure(
+        self, message: str, client: BleakClient, err: Exception
+    ) -> None:
+        """Log a failed write or read, and drop the client if the failure is about the link.
+
+        Only a failed request says anything about the link. A bug in a
+        transform, say, is no reason to disconnect. Raises NotConnectedError
+        in place of the error when the link turns out to be gone, so callers
+        can tell that from a request the device rejected or never answered.
+        """
+        self._log_failure(message, err)
+        stale = await self._forget_stale_services(client, err)
+        if not (stale or is_connection_error(err)):
+            return
+        gone = not client.is_connected
+        await self._drop_client(client)
+        if gone and not isinstance(err, NotConnectedError) and is_connection_error(err):
+            raise NotConnectedError(describe_error(err)) from err
 
     async def read(self, uuid: str) -> any:
         """Read one characteristic now and return its transformed value."""
@@ -678,11 +750,9 @@ class BleDataUpdateCoordinator:
         client = await self._make_client()
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT.total_seconds()):
-                bytez = await client.read_gatt_char(uuid)
+                bytez = await _request(client, client.read_gatt_char(uuid))
         except Exception as err:
-            self._log_failure("Failed to read data from device", err)
-            if is_connection_error(err):
-                await self._drop_client(client)
+            await self._after_request_failure("Failed to read data from device", client, err)
             raise
 
         _LOGGER.info("For GATT uuid %s, got bytes %s", uuid, bytez)
@@ -698,8 +768,7 @@ class BleDataUpdateCoordinator:
 
     async def force_data_clear(self) -> None:
         """Remove all result data."""
-        async with self._results_lock:
-            self._results = {}
+        self._results = {}
 
     async def shutdown(self) -> None:
         """Stop all clients and shutdown bluetooth connections."""

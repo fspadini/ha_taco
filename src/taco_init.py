@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import logging
 
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.exceptions import (ConfigEntryAuthFailed, ConfigEntryNotReady)
 from homeassistant.core import HomeAssistant
 
@@ -21,7 +22,12 @@ from .taco_gatt_read_transform import (
     ZoneInfo,
     NETWORK_DEVICE_INDEX
 )
-from .ble_data_update_coordinator import BleDataUpdateCoordinator, is_connection_error
+from .ble_data_update_coordinator import (
+    BleDataUpdateCoordinator,
+    NotConnectedError,
+    describe_error,
+    is_connection_error,
+)
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -86,13 +92,22 @@ async def _validate_ping(ble_coordinator: BleDataUpdateCoordinator):
         results = await ble_coordinator.poll()
         network_device_index = results.get(NETWORK_DEVICE_INDEX)
         if network_device_index is None:
-            raise Exception("Could not get network device index, is the device online and connected?")
+            raise ConfigEntryNotReady(
+                "Could not get network device index, is the device online and connected?"
+            )
 
         # In theory we should be able to make this write request prior to sending the password
         # Since it is just a ping. However, if a bug report comes in then we may need to remove the write.
         await ble_coordinator.write([WriteRequest(PING_NETWORK_DEVICE_INDEX, extra=network_device_index)])
+    except ConfigEntryNotReady:
+        raise
     except Exception as err:
-        raise ConfigEntryNotReady(err) from err
+        if isinstance(err, UpdateFailed) or is_connection_error(err):
+            # The device is not reachable right now, try again later.
+            raise ConfigEntryNotReady(describe_error(err)) from err
+        # Anything else is a bug. Retrying would only hide it, let Home
+        # Assistant report it.
+        raise
 
 
 async def _validate_password(password: MaskedString | None, ble_coordinator: BleDataUpdateCoordinator):
@@ -108,13 +123,16 @@ async def _validate_password(password: MaskedString | None, ble_coordinator: Ble
 
     try:
         await ble_coordinator.write([WriteRequest(PROVIDE_PASSWORD, extra=password)])
+    except NotConnectedError as err:
+        # There is no connection, which says nothing about the password, and
+        # the device never got it. Try the setup again later, rather than
+        # asking the user to enter the password again.
+        raise ConfigEntryNotReady(describe_error(err)) from err
     except Exception as err:
-        if is_connection_error(err):
-            # The link dropped, which says nothing about the password (the
-            # write succeeds even when it is wrong). Try the setup again
-            # later, rather than asking the user to enter the password again.
-            raise ConfigEntryNotReady(err) from err
-        raise ConfigEntryAuthFailed(err) from err
+        # Anything else, including a write the device rejected or did not
+        # answer in time, must not be retried automatically: every attempt
+        # may count towards the device locking out.
+        raise ConfigEntryAuthFailed(describe_error(err)) from err
 
     # Only report the login state for now, rather than failing setup,
     # so sensors keep working while the status flags are confirmed.

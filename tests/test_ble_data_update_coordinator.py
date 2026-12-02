@@ -13,18 +13,8 @@ import pytest
 from bleak.exc import BleakCharacteristicNotFoundError, BleakError
 from bleak_retry_connector import BleakOutOfConnectionSlotsError
 
-# The real homeassistant.components.bluetooth pulls in the adapter and dbus
-# stack. The coordinator only uses it to look a device up, so stub it out.
-import homeassistant.components as _components
-
-_bluetooth = types.ModuleType("homeassistant.components.bluetooth")
-_bluetooth.async_ble_device_from_address = lambda hass, address, connectable=True: None
-sys.modules["homeassistant.components.bluetooth"] = _bluetooth
-_components.bluetooth = _bluetooth
-
-# The integration lives at the repository root, and its __init__.py needs a
-# running Home Assistant. Import the src package directly instead.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# conftest.py stubs homeassistant.components.bluetooth and puts the repository
+# root on the path, so the src package can be imported on its own here.
 
 from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
 
@@ -51,8 +41,20 @@ def make_gatt(zone_transform=None):
 
 
 class FakeClient:
-    def __init__(self, on_disconnect):
+    """Stands in for the BleakClient that establish_connection returns.
+
+    It copies the behaviour of the ESPHome proxy backend where that matters
+    to the coordinator:
+    - disconnect() goes by the device's address, so calling it on an old
+      client takes down whichever connection the device has now;
+    - subscribing twice to the same characteristic is an error;
+    - once disconnected the services are forgotten, and a request then fails
+      with "characteristic not found" rather than "not connected".
+    """
+
+    def __init__(self, on_disconnect, registry):
         self.on_disconnect = on_disconnect
+        self.registry = registry
         self.is_connected = True
         self.values = {ZONE: b"\x00", INDEX: b"\x07"}
         self.notify = {}
@@ -60,13 +62,23 @@ class FakeClient:
         self.notify_error = None
         self.hang_reads = False
         self.reads = 0
+        self.writes = 0
+        self.cache_cleared = 0
+
+    def _check_connected(self, uuid):
+        if not self.is_connected:
+            raise BleakCharacteristicNotFoundError(uuid)
 
     async def start_notify(self, uuid, cb):
+        self._check_connected(uuid)
         if self.notify_error:
             raise self.notify_error
+        if uuid in self.notify:
+            raise BleakError("Notifications are already enabled")
         self.notify[uuid] = cb
 
     async def read_gatt_char(self, uuid):
+        self._check_connected(uuid)
         self.reads += 1
         if self.hang_reads:
             await asyncio.sleep(3600)
@@ -75,12 +87,21 @@ class FakeClient:
         return bytearray(self.values[uuid])
 
     async def write_gatt_char(self, uuid, data):
-        pass
+        self._check_connected(uuid)
+        self.writes += 1
 
-    async def disconnect(self):
+    async def clear_cache(self):
+        self.cache_cleared += 1
+
+    def drop_link(self):
+        """The link goes away, as when the proxy or the device does."""
         if self.is_connected:
             self.is_connected = False
             self.on_disconnect(self)
+
+    async def disconnect(self):
+        for client in self.registry:
+            client.drop_link()
 
 
 class Hass:
@@ -88,7 +109,8 @@ class Hass:
         self.tasks = []
 
     def async_create_task(self, coro):
-        task = asyncio.ensure_future(coro)
+        # Eager, like Home Assistant's: runs until its first real wait.
+        task = asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True)
         self.tasks.append(task)
         return task
 
@@ -112,7 +134,7 @@ def env(monkeypatch):
             await state.connect_gate.wait()
         if state.connect_error:
             raise state.connect_error
-        client = FakeClient(disconnected_callback)
+        client = FakeClient(disconnected_callback, state.clients)
         if state.prepare:
             state.prepare(client)
         state.clients.append(client)
@@ -237,10 +259,12 @@ async def test_stale_disconnect_callback_does_not_wipe_data(env):
     old = env.clients[0]
     await env.coord._drop_client(old)
     await env.coord.poll()
+    new = env.clients[1]
+    reads = new.reads
     env.coord._on_disconnect(old)              # late callback from the old client
-    await asyncio.gather(*env.coord._hass.tasks)
+    assert env.coord._setup_complete and env.coord._results["zone"] == b"\x00"
     assert (await env.coord.poll())["zone"] == b"\x00"
-    assert env.coord._setup_complete
+    assert new.reads == reads and len(env.clients) == 2   # nothing had to be redone
 
 
 async def test_client_made_by_write_still_gets_set_up(env):
@@ -285,8 +309,7 @@ async def test_cancelled_setup_drops_the_half_set_up_client(env):
 async def test_no_reconnect_after_shutdown(env):
     await env.coord.poll()
     await env.coord.shutdown()
-    with pytest.raises(UpdateFailed):
-        await env.coord.poll()
+    assert await env.coord.poll() == {}            # quietly, nobody is listening
     with pytest.raises(BleakError):
         await env.coord.write([WRITE_REQUEST])
     assert len(env.clients) == 1 and not env.clients[0].is_connected
@@ -311,8 +334,8 @@ async def test_slow_disconnect_of_dropped_client_keeps_new_clients_data(env):
     gate = asyncio.Event()
     orig = a.disconnect
     async def slow_disconnect():
-        await gate.wait()
-        await orig()
+        await orig()                     # the request goes out right away...
+        await gate.wait()                # ...but it takes a while to be confirmed
     a.disconnect = slow_disconnect
     async def fail(uuid, data):
         raise BleakError("Not connected")
@@ -528,8 +551,7 @@ async def test_shutdown_does_not_wait_for_a_connect_in_progress(env):
     while not env.connecting:
         await asyncio.sleep(0)
     await asyncio.wait_for(env.coord.shutdown(), 1)
-    with pytest.raises(UpdateFailed):              # an ordinary failure, not a cancellation
-        await poll
+    assert await poll == {}                        # ends quietly, not with a cancellation
     assert env.clients == [] and env.coord._connect_task is None
 
 
@@ -641,4 +663,250 @@ async def test_password_write_failing_on_the_link_is_not_an_auth_failure(env):
         await taco_init._validate_password(password, env.coord)
     with pytest.raises(ConfigEntryAuthFailed):       # too long is still an auth problem
         await taco_init._validate_password(types.SimpleNamespace(value="x" * 21), env.coord)
+
+
+# ---- telling a dropped link from a rejected request -------------------------
+
+
+async def test_dropped_link_reported_as_missing_characteristic_is_still_a_link_error(env, caplog):
+    """Once disconnected the backend says "characteristic not found", see FakeClient."""
+    def prepare(client):
+        original = client.start_notify
+        async def start_notify(uuid, cb):
+            await original(uuid, cb)
+            client.drop_link()                     # right after subscribing
+        client.start_notify = start_notify
+    env.prepare = prepare
+    with caplog.at_level(logging.WARNING), pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    assert env.clients[0].cache_cleared == 0
+    assert not caplog.records
+
+
+async def test_write_on_a_dropped_link_raises_not_connected(env):
+    await env.coord.poll()
+    env.clients[0].drop_link()
+    env.connect_error = BleakError("unreachable")
+    with pytest.raises(mod.NotConnectedError):     # could not reconnect
+        await env.coord.write([WRITE_REQUEST])
+
+    env.connect_error = None
+    await env.coord.poll()
+    client = env.clients[-1]
+    async def drop_then_fail(uuid, data):
+        client.drop_link()
+        raise BleakError("Disconnected")
+    client.write_gatt_char = drop_then_fail
+    with pytest.raises(mod.NotConnectedError):     # dropped during the write
+        await env.coord.write([WRITE_REQUEST])
+
+
+async def test_rejected_write_is_not_reported_as_not_connected(env):
+    await env.coord.poll()
+    async def reject(uuid, data):
+        raise BleakError("Write not permitted")
+    env.clients[0].write_gatt_char = reject
+    with pytest.raises(BleakError) as err:
+        await env.coord.write([WRITE_REQUEST])
+    assert not isinstance(err.value, mod.NotConnectedError)
+
+
+async def test_write_times_out(env, monkeypatch):
+    monkeypatch.setattr(mod, "REQUEST_TIMEOUT", mod.timedelta(seconds=0.05))
+    await env.coord.poll()
+    async def hang(uuid, data):
+        await asyncio.sleep(3600)
+    env.clients[0].write_gatt_char = hang
+    with pytest.raises(TimeoutError):
+        await env.coord.write([WRITE_REQUEST])
+    assert not env.clients[0].is_connected and env.coord._client is None
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        ("unreachable", ConfigEntryNotReady),      # no connection, password never sent
+        ("dropped", ConfigEntryNotReady),
+        ("rejected", ConfigEntryAuthFailed),       # the device may count these, never retry
+        ("timeout", ConfigEntryAuthFailed),
+    ],
+)
+async def test_password_failure_only_retries_when_there_was_no_connection(
+    env, monkeypatch, failure, expected
+):
+    monkeypatch.setattr(mod, "REQUEST_TIMEOUT", mod.timedelta(seconds=0.05))
+    password = types.SimpleNamespace(value="secret")
+    if failure == "unreachable":
+        env.connect_error = BleakError("unreachable")
+    else:
+        await env.coord.poll()
+        client = env.clients[0]
+        async def write(uuid, data):
+            if failure == "dropped":
+                client.drop_link()
+                raise BleakError("Disconnected")
+            if failure == "rejected":
+                raise BleakError("Insufficient authentication")
+            await asyncio.sleep(3600)
+        client.write_gatt_char = write
+    with pytest.raises(expected):
+        await taco_init._validate_password(password, env.coord)
+
+
+# ---- cancellation around the connect ------------------------------------------
+
+
+async def test_client_is_kept_when_cancelled_just_as_the_connect_finished(env):
+    env.connect_gate = asyncio.Event()
+    poll = asyncio.ensure_future(env.coord.poll())
+    while not env.connecting:
+        await asyncio.sleep(0)
+    env.connect_gate.set()
+    await asyncio.sleep(0)                         # the connect task finishes...
+    assert env.coord._connect_task.done()
+    poll.cancel()                                  # ...before the poll picks it up
+    with pytest.raises(asyncio.CancelledError):
+        await poll
+    assert env.coord._client is env.clients[0]
+    await env.coord.shutdown()
+    assert not env.clients[0].is_connected         # so it could still be closed
+
+
+async def test_cancellation_inside_the_connect_is_an_ordinary_failure(env, monkeypatch):
+    async def establish_connection(**kwargs):
+        raise asyncio.CancelledError()             # nobody cancelled us
+    monkeypatch.setattr(mod, "establish_connection", establish_connection)
+    with pytest.raises(UpdateFailed, match="was cancelled"):
+        await env.coord.poll()
+    with pytest.raises(mod.NotConnectedError):
+        await env.coord.write([WRITE_REQUEST])
+
+
+# ---- unload under way ---------------------------------------------------------
+
+
+async def test_unload_during_link_check_is_quiet(env, caplog):
+    await env.coord.poll()
+    a = env.clients[0]
+    gate = asyncio.Event()
+    original = a.read_gatt_char
+    async def read(uuid):
+        await gate.wait()
+        return await original(uuid)
+    a.read_gatt_char = read
+    expire_link_check(env.coord)
+    poll = asyncio.ensure_future(env.coord.poll())
+    await asyncio.sleep(0.01)
+    with caplog.at_level(logging.WARNING):
+        await env.coord.shutdown()
+        gate.set()
+        assert await poll == {}
+    assert not caplog.records and len(env.clients) == 1
+
+
+async def test_write_loop_wrong_password_during_unload_does_not_give_up(env, caplog, monkeypatch):
+    runtime_data = make_runtime_data(env.coord)
+    async def send(actions, coord):
+        await coord.shutdown()
+        raise taco_init.TacoNotAuthenticated("no status")
+    monkeypatch.setattr(taco_init, "_send_write_requests", send)
+    with caplog.at_level(logging.WARNING):
+        await taco_init._loop({}, runtime_data)
+    assert not caplog.records and runtime_data.force_zone_on[0] is True
+
+
+# ---- the link check -----------------------------------------------------------
+
+
+async def test_link_check_is_not_repeated_until_the_next_interval(env):
+    await env.coord.poll()
+    expire_link_check(env.coord)
+    await env.coord.poll()
+    reads = env.clients[0].reads
+    await env.coord.poll()
+    assert env.clients[0].reads == reads
+
+
+async def test_bug_found_by_the_link_check_keeps_the_connection(env):
+    await env.coord.poll()
+    def bad(_bytes):
+        raise ValueError("transform bug")
+    env.coord._gatt.services[0].characteristics[0].read_transform = bad
+    expire_link_check(env.coord)
+    with pytest.raises(ExceptionGroup):
+        await env.coord.poll()
+    assert env.clients[0].is_connected and env.coord._client is env.clients[0]
+    await env.coord.poll()                         # and not again on every poll
+    assert len(env.clients) == 1
+
+
+async def test_link_check_with_mixed_errors_is_not_just_a_dead_link(env):
+    await env.coord.poll()
+    second = Characteristic(
+        uuid="second-uuid", properties=[Property.READ, Property.NOTIFY],
+        read_action=ReadAction.SUBSCRIBE, read_transform=lambda b: ReadResult("second", b),
+    )
+    env.coord._gatt.services[0].characteristics.append(second)
+    async def read(uuid):
+        raise BleakError("Not connected") if uuid == ZONE else ValueError("bug")
+    env.clients[0].read_gatt_char = read
+    expire_link_check(env.coord)
+    with pytest.raises(ExceptionGroup):            # not UpdateFailed, the bug must show
+        await env.coord.poll()
+
+
+async def test_link_dropping_as_the_poll_finishes_is_a_failure(env):
+    await env.coord.poll()
+    a = env.clients[0]
+    original = a.read_gatt_char
+    async def read(uuid):
+        value = await original(uuid)
+        a.drop_link()                              # the reply made it, then the link went
+        return value
+    a.read_gatt_char = read
+    expire_link_check(env.coord)
+    with pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    assert (await env.coord.poll())["index"] == b"\x07" and len(env.clients) == 2
+
+
+# ---- a read racing a notification ---------------------------------------------
+
+
+async def test_stale_setup_read_does_not_overwrite_newer_notification(env):
+    def prepare(client):
+        original = client.read_gatt_char
+        async def read(uuid):
+            value = await original(uuid)
+            if uuid == ZONE:
+                await client.notify[ZONE](None, bytearray(b"\x09"))
+            return value
+        client.read_gatt_char = read
+    env.prepare = prepare
+    assert (await env.coord.poll())["zone"] == b"\x09"
+
+
+async def test_stale_requested_read_does_not_overwrite_newer_notification(env):
+    await env.coord.poll()
+    a = env.clients[0]
+    original = a.read_gatt_char
+    async def read(uuid):
+        value = await original(uuid)
+        await a.notify[ZONE](None, bytearray(b"\x09"))
+        return value
+    a.read_gatt_char = read
+    assert await env.coord.read(ZONE) == b"\x00"  # the caller gets what it read
+    assert (await env.coord.poll())["zone"] == b"\x09"
+
+
+# ---- backoff ------------------------------------------------------------------
+
+
+async def test_setup_backoff_is_capped(env):
+    env.prepare = lambda c: setattr(c, "read_error", BleakError("boom"))
+    for _ in range(8):
+        expire_setup_backoff(env.coord)
+        with pytest.raises(UpdateFailed):
+            await env.coord.poll()
+    assert env.coord._setup_retry_delay == mod.MAX_SETUP_RETRY_DELAY.total_seconds()
 
