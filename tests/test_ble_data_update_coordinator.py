@@ -120,6 +120,10 @@ def expire_link_check(coord):
     coord._link_checked_at -= mod.LINK_CHECK_INTERVAL.total_seconds() + 1
 
 
+def expire_setup_backoff(coord):
+    coord._setup_retry_at = 0.0
+
+
 async def test_happy_path(env):
     data = await env.coord.poll()
     assert data["zone"] == b"\x00" and data["index"] == b"\x07"
@@ -146,6 +150,7 @@ async def test_half_setup_client_is_never_reused(env):
     first = env.clients[0]
     assert not first.is_connected and env.coord._client is None
     env.prepare = None
+    expire_setup_backoff(env.coord)
     data = await env.coord.poll()
     assert len(env.clients) == 2 and ZONE in env.clients[1].notify
     assert data["zone"] == b"\x00"
@@ -361,3 +366,112 @@ async def test_unload_during_link_check_does_not_reconnect(env):
     except Exception:
         pass
     assert not any(c.is_connected for c in env.clients), "connection left open after shutdown"
+
+
+async def test_persistent_setup_failure_backs_off(env):
+    """Setup that always fails must not connect and disconnect on every poll."""
+    def prepare(client):
+        original = client.read_gatt_char
+        async def read(uuid):
+            if uuid == INDEX:
+                raise BleakError("Characteristic index-uuid was not found!")
+            return await original(uuid)
+        client.read_gatt_char = read
+    env.prepare = prepare
+    for _ in range(10):
+        with pytest.raises(UpdateFailed):
+            await env.coord.poll()
+    assert len(env.clients) == 1
+    first_delay = env.coord._setup_retry_delay
+
+    expire_setup_backoff(env.coord)
+    with pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    assert len(env.clients) == 2
+    assert env.coord._setup_retry_delay == 2 * first_delay
+
+    env.prepare = None                    # the device recovered
+    expire_setup_backoff(env.coord)
+    assert (await env.coord.poll())["index"] == b"\x07"
+    assert env.coord._setup_retry_delay == 0
+
+
+async def test_write_drop_during_link_check_is_not_a_partial_success(env):
+    await env.coord.poll()
+    a = env.clients[0]
+    gate, in_read = asyncio.Event(), asyncio.Event()
+    original_read = a.read_gatt_char
+    async def slow_read(uuid):
+        in_read.set()
+        await gate.wait()
+        return await original_read(uuid)
+    a.read_gatt_char = slow_read
+    async def fail(uuid, data):
+        raise BleakError("GATT error")
+    a.write_gatt_char = fail
+    original_disconnect = a.disconnect
+    async def slow_disconnect():
+        gate.set()                        # the in-flight read replies land first
+        await asyncio.sleep(0.05)
+        await original_disconnect()
+    a.disconnect = slow_disconnect
+
+    expire_link_check(env.coord)
+    poll = asyncio.ensure_future(env.coord.poll())
+    await in_read.wait()
+    with pytest.raises(BleakError):
+        await env.coord.write([WRITE_REQUEST])
+    with pytest.raises(UpdateFailed):
+        await poll
+    data = await env.coord.poll()         # and the next poll is whole again
+    assert data["index"] == b"\x07" and data["zone"] == b"\x00"
+
+
+async def test_disconnect_right_after_last_setup_read_is_not_an_empty_success(env):
+    def prepare(client):
+        if env.clients:
+            return
+        original = client.read_gatt_char
+        left = {"reads": 2}
+        async def read(uuid):
+            value = await original(uuid)
+            left["reads"] -= 1
+            if left["reads"] == 0:
+                client.is_connected = False
+                client.on_disconnect(client)
+            return value
+        client.read_gatt_char = read
+    env.prepare = prepare
+    with pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    await asyncio.gather(*env.coord._hass.tasks)
+    assert not env.coord._setup_complete
+    data = await env.coord.poll()
+    assert data["zone"] == b"\x00" and ZONE in env.clients[-1].notify
+
+
+async def test_stale_read_does_not_overwrite_newer_notification(env):
+    await env.coord.poll()
+    a = env.clients[0]
+    original = a.read_gatt_char
+    async def read(uuid):
+        value = await original(uuid)      # the device answered with the old value
+        if uuid == ZONE:                  # then a newer notification is handled first
+            await a.notify[ZONE](None, bytearray(b"\x09"))
+        return value
+    a.read_gatt_char = read
+    expire_link_check(env.coord)
+    assert (await env.coord.poll())["zone"] == b"\x09"
+
+    a.read_gatt_char = original           # a later read does win again
+    a.values[ZONE] = b"\x0a"
+    expire_link_check(env.coord)
+    assert (await env.coord.poll())["zone"] == b"\x0a"
+
+
+async def test_hung_setup_times_out(env, monkeypatch):
+    monkeypatch.setattr(mod, "SETUP_TIMEOUT", mod.timedelta(seconds=0.05))
+    env.prepare = lambda c: setattr(c, "hang_reads", True)
+    with pytest.raises(UpdateFailed):
+        await asyncio.wait_for(env.coord.poll(), 2)
+    assert not env.clients[0].is_connected

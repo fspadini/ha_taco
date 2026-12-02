@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import asyncio
 import time
+from functools import partial
 
 from dataclasses import dataclass
 from datetime import timedelta, datetime
@@ -40,6 +41,16 @@ LINK_CHECK_TIMEOUT = timedelta(seconds=15)
 
 # Likewise for disconnecting a client that already failed.
 DISCONNECT_TIMEOUT = timedelta(seconds=10)
+
+# And for subscribing and the initial reads on a fresh connection.
+SETUP_TIMEOUT = timedelta(seconds=30)
+
+# When setup fails on a connection that was established fine (so reconnecting
+# right away would most likely just fail the same way), wait this long before
+# connecting again, doubling each time. Otherwise every 1 second poll would
+# connect, fail and disconnect.
+MIN_SETUP_RETRY_DELAY = timedelta(seconds=5)
+MAX_SETUP_RETRY_DELAY = timedelta(seconds=60)
 
 # What a broken Bluetooth link raises (every bleak_retry_connector error is a
 # BleakError). These are expected whenever the device or the proxy goes away,
@@ -125,7 +136,7 @@ async def _read_gatt(
         bytez,
     )
     transformed_result = characteristic.read_transform(bytez)
-    await handler(transformed_result, quiet=quiet)
+    await handler(transformed_result)
 
 
 async def _setup_notification_subscriptions(
@@ -173,6 +184,16 @@ class BleDataUpdateCoordinator:
         # leave behind a connection nothing will ever close.
         self._closed = False
 
+        # Backoff after a failed setup, see MIN_SETUP_RETRY_DELAY.
+        self._setup_retry_at = 0.0
+        self._setup_retry_delay = 0.0
+
+        # Counts notifications, and remembers the count at each key's latest
+        # one, so a read that started before a notification can be told apart
+        # from one that started after it. See _consume_result.
+        self._notification_count = 0
+        self._notified_at: dict[str, int] = {}
+
         self.update_interval = DEFAULT_UPDATE_INTERVAL
 
     async def _consume_result(
@@ -180,8 +201,15 @@ class BleDataUpdateCoordinator:
         result: _GattReadResult,
         is_from_notification: bool = False,
         quiet: bool = False,
+        read_started_at: int | None = None,
     ) -> None:
-        """Add new incoming data to our current results."""
+        """Add new incoming data to our current results.
+
+        For a read, read_started_at is the notification count from before the
+        request was sent. The reply to a read can be handled after a
+        notification that the device sent later, and would then put the old
+        value back, so a read loses to any notification that arrived since.
+        """
 
         if not result or not hasattr(result, "key") or not hasattr(result, "value"):
             _LOGGER.warning(
@@ -196,6 +224,19 @@ class BleDataUpdateCoordinator:
             result,
             "notification" if is_from_notification else "poll",
         )
+
+        if is_from_notification:
+            self._notification_count += 1
+            self._notified_at[result.key] = self._notification_count
+        elif (
+            read_started_at is not None
+            and self._notified_at.get(result.key, 0) > read_started_at
+        ):
+            _LOGGER.debug(
+                "Ignoring read of %s, a notification since has a newer value",
+                result.key,
+            )
+            return
 
         async with self._results_lock:
             self._results[result.key] = result.value
@@ -308,10 +349,15 @@ class BleDataUpdateCoordinator:
         ]
 
     @callback
-    async def setup(self) -> None:
-        """Initialize a client and establish subscriptions."""
+    async def setup(self) -> BleakClient:
+        """Initialize a client and establish subscriptions, returns the set up client."""
         if self._is_connected() and self._setup_complete:
-            return
+            return self._client
+
+        if time.monotonic() < self._setup_retry_at:
+            raise BleakError(
+                f"Setting up {self._ble_device.address} failed, waiting to retry"
+            )
 
         client = await self._make_client()
 
@@ -342,23 +388,35 @@ class BleDataUpdateCoordinator:
 
         step = "Failed to setup notifications for device"
         try:
-            async with asyncio.TaskGroup() as group:
-                for characteristic in notification_gatt_characteristics:
-                    group.create_task(
-                        _setup_notification_subscriptions(
-                            client, characteristic, self._consume_result
+            async with asyncio.timeout(SETUP_TIMEOUT.total_seconds()):
+                async with asyncio.TaskGroup() as group:
+                    for characteristic in notification_gatt_characteristics:
+                        group.create_task(
+                            _setup_notification_subscriptions(
+                                client, characteristic, self._consume_result
+                            )
                         )
-                    )
 
-            step = "Failed to index device"
-            async with asyncio.TaskGroup() as group:
-                for characteristic in index_gatt_characteristics:
-                    group.create_task(
-                        _read_gatt(client, characteristic, self._consume_result)
-                    )
-        except BaseException as err:
+                step = "Failed to index device"
+                handler = partial(
+                    self._consume_result, read_started_at=self._notification_count
+                )
+                async with asyncio.TaskGroup() as group:
+                    for characteristic in index_gatt_characteristics:
+                        group.create_task(_read_gatt(client, characteristic, handler))
+        except (Exception, asyncio.CancelledError) as err:
             if isinstance(err, Exception):
                 self._log_failure(step, err)
+                # The connection itself worked, so back off before the next
+                # attempt rather than reconnecting on every poll.
+                self._setup_retry_delay = min(
+                    max(
+                        self._setup_retry_delay * 2,
+                        MIN_SETUP_RETRY_DELAY.total_seconds(),
+                    ),
+                    MAX_SETUP_RETRY_DELAY.total_seconds(),
+                )
+                self._setup_retry_at = time.monotonic() + self._setup_retry_delay
             # Never keep a half set up client (also when cancelled part way).
             # It still counts as connected, so it would be reused as is,
             # without its notifications, and the entities would silently
@@ -366,17 +424,22 @@ class BleDataUpdateCoordinator:
             await self._drop_client(client)
             raise
 
-        if client is not self._client:
-            # The write loop dropped it meanwhile, start over on the next poll.
+        if client is not self._client or not client.is_connected:
+            # It disconnected, or the write loop dropped it, just as setup
+            # finished. Its data is gone, start over on the next poll.
             raise BleakError(
-                f"The connection to {self._ble_device.address} was replaced during setup"
+                f"The connection to {self._ble_device.address} was lost during setup"
             )
 
         self._setup_complete = True
+        self._setup_retry_delay = 0.0
         self._link_checked_at = time.monotonic()
+        return client
 
-    async def _check_link(self, client: BleakClient) -> None:
+    async def _check_link(self, client: BleakClient) -> BleakClient:
         """Every so often, prove the link still works by re-reading the subscribed state.
+
+        Returns the client to carry on with, a new one if it had to reconnect.
 
         When the proxy's connection to Home Assistant dies, the client can
         keep reporting is_connected while no notification will ever arrive
@@ -385,16 +448,19 @@ class BleDataUpdateCoordinator:
         """
 
         if time.monotonic() - self._link_checked_at < LINK_CHECK_INTERVAL.total_seconds():
-            return
+            return client
 
+        handler = partial(
+            self._consume_result,
+            quiet=True,
+            read_started_at=self._notification_count,
+        )
         try:
             async with asyncio.timeout(LINK_CHECK_TIMEOUT.total_seconds()):
                 async with asyncio.TaskGroup() as group:
                     for characteristic in self._subscribed_characteristics():
                         group.create_task(
-                            _read_gatt(
-                                client, characteristic, self._consume_result, quiet=True
-                            )
+                            _read_gatt(client, characteristic, handler, quiet=True)
                         )
         except Exception as err:
             if not _is_connection_error(err):
@@ -407,10 +473,10 @@ class BleDataUpdateCoordinator:
                 _describe_error(err),
             )
             await self._drop_client(client)
-            await self.setup()
-            return
+            return await self.setup()
 
         self._link_checked_at = time.monotonic()
+        return client
 
     @callback
     async def poll(self) -> dict[str, any]:
@@ -436,9 +502,7 @@ class BleDataUpdateCoordinator:
 
         # Does nothing unless we lost connection at some point (or a write
         # reconnected without setting up), then it re-does our notifications.
-        await self.setup()
-
-        client = await self._make_client()
+        client = await self.setup()
 
         # These are characteristics we should constantly request new updates for.
         poll_gatt_characteristics = [
@@ -460,7 +524,15 @@ class BleDataUpdateCoordinator:
             await self._drop_client(client)
             raise
 
-        await self._check_link(client)
+        client = await self._check_link(client)
+
+        if client is not self._client or not self._setup_complete:
+            # The write loop dropped the client (and with it the data) while
+            # we were reading from it. What is left is incomplete, so report
+            # a failure rather than hand it out, the next poll sets up again.
+            raise BleakError(
+                f"The connection to {self._ble_device.address} was lost during the poll"
+            )
 
         async with self._results_lock:
             return self._results.copy()
@@ -535,5 +607,13 @@ class BleDataUpdateCoordinator:
             client, self._client = self._client, None
             self._setup_complete = False
         if client and client.is_connected:
-            await client.disconnect()
+            try:
+                async with asyncio.timeout(DISCONNECT_TIMEOUT.total_seconds()):
+                    await client.disconnect()
+            except Exception:  # Must not stop the unload.
+                _LOGGER.debug(
+                    "Ignoring error disconnecting from device %s",
+                    self._ble_device.address,
+                    exc_info=True,
+                )
         await self.force_data_clear()
