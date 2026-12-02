@@ -1,0 +1,5 @@
+# What the tests need. Home Assistant itself provides these at runtime.
+homeassistant>=2025.10.0
+bleak-retry-connector
+pytest
+pytest-asyncio

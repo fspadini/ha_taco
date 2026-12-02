@@ -77,6 +77,18 @@ To get files from home assistant to my local box:
 scp -r root@192.168.1.24:/root/config/custom_components/ha_taco/* /home/kobaj/windir/Workspace/Code/ha_taco/
 ```
 
+#### Tests
+
+The Bluetooth connection handling has tests that run against a fake BLE client, so they need neither a Taco nor a running Home Assistant:
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -r requirements_test.txt
+.venv/bin/pytest tests
+```
+
+Run them as `pytest tests` (the config lives in `tests/pytest.ini`). A bare `pytest` from the repository root tries to import the integration's own `__init__.py`, which only works inside Home Assistant.
+
 #### Architecture
 
 This integration was written to be as modular and extensible as possible. Anything inside of the src folder not prefixed with `taco_` is 100% reusable for another project.
