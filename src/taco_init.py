@@ -21,7 +21,7 @@ from .taco_gatt_read_transform import (
     ZoneInfo,
     NETWORK_DEVICE_INDEX
 )
-from .ble_data_update_coordinator import BleDataUpdateCoordinator
+from .ble_data_update_coordinator import BleDataUpdateCoordinator, is_connection_error
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -109,6 +109,11 @@ async def _validate_password(password: MaskedString | None, ble_coordinator: Ble
     try:
         await ble_coordinator.write([WriteRequest(PROVIDE_PASSWORD, extra=password)])
     except Exception as err:
+        if is_connection_error(err):
+            # The link dropped, which says nothing about the password (the
+            # write succeeds even when it is wrong). Try the setup again
+            # later, rather than asking the user to enter the password again.
+            raise ConfigEntryNotReady(err) from err
         raise ConfigEntryAuthFailed(err) from err
 
     # Only report the login state for now, rather than failing setup,
@@ -202,6 +207,9 @@ async def _loop(state: dict, runtime_data: TacoRuntimeData):
     # 5 minutes. So we need to repeatedly send it the same commands
     # over and over again to keep it awake and acting like we want.
 
+    if runtime_data.ble_coordinator.is_closed:
+        return  # Unloading.
+
     actions = _create_write_requests(runtime_data)
     if not actions:
         state.clear()
@@ -222,10 +230,16 @@ async def _loop(state: dict, runtime_data: TacoRuntimeData):
     try:
         await _send_write_requests(actions, runtime_data.ble_coordinator)
     except TacoNotAuthenticated as err:
+        if runtime_data.ble_coordinator.is_closed:
+            return
         # Don't retry, every retry is another password attempt.
         _give_up(state, runtime_data, f"{err}, check the password")
         return
     except Exception as err:  # Retry later, rather than every second.
+        if runtime_data.ble_coordinator.is_closed:
+            # Unloaded while this write was under way, which is not the
+            # write failing. Leave the switches alone and say nothing.
+            return
         failures = state.get(_FAILURES_KEY, 0) + 1
         if failures >= _MAX_WRITE_ATTEMPTS:
             _give_up(state, runtime_data, f"{err} (after {failures} attempts)")

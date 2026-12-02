@@ -10,7 +10,7 @@ import types
 from pathlib import Path
 
 import pytest
-from bleak.exc import BleakError
+from bleak.exc import BleakCharacteristicNotFoundError, BleakError
 from bleak_retry_connector import BleakOutOfConnectionSlotsError
 
 # The real homeassistant.components.bluetooth pulls in the adapter and dbus
@@ -31,6 +31,8 @@ from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
 from src import ble_data_update_coordinator as mod  # noqa: E402
 from src.gatt import Gatt, Service, Characteristic, Property, ReadAction  # noqa: E402
 from src.taco_gatt_read_transform import ReadResult  # noqa: E402
+from src import taco_init  # noqa: E402
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady  # noqa: E402
 
 ZONE, INDEX = "zone-uuid", "index-uuid"
 
@@ -100,9 +102,14 @@ WRITE_REQUEST = types.SimpleNamespace(action="a", extra=None)
 
 @pytest.fixture
 def env(monkeypatch):
-    state = types.SimpleNamespace(clients=[], connect_error=None, prepare=None)
+    state = types.SimpleNamespace(
+        clients=[], connect_error=None, prepare=None, connect_gate=None, connecting=0
+    )
 
     async def establish_connection(client_class, device, name, disconnected_callback, ble_device_callback):
+        if state.connect_gate:
+            state.connecting += 1
+            await state.connect_gate.wait()
         if state.connect_error:
             raise state.connect_error
         client = FakeClient(disconnected_callback)
@@ -475,3 +482,163 @@ async def test_hung_setup_times_out(env, monkeypatch):
     with pytest.raises(UpdateFailed):
         await asyncio.wait_for(env.coord.poll(), 2)
     assert not env.clients[0].is_connected
+
+
+async def test_notification_handler_error_is_logged_not_lost(env, caplog):
+    await env.coord.poll()
+    def bad(_bytes):
+        raise ValueError("transform bug")
+    env.coord._gatt.services[0].characteristics[0].read_transform = bad
+    with caplog.at_level(logging.ERROR):
+        await env.clients[0].notify[ZONE](None, bytearray(b"\x01"))   # must not raise
+    assert any("Failed to handle a notification" in r.message and r.exc_info for r in caplog.records)
+    assert env.coord._client is env.clients[0]
+
+
+async def test_write_transform_bug_keeps_the_connection(env):
+    await env.coord.poll()
+    def bad(_action, _extra):
+        raise ValueError("transform bug")
+    env.coord._gatt.services[0].characteristics[2].write_transform = bad
+    with pytest.raises(ValueError):
+        await env.coord.write([WRITE_REQUEST])
+    assert env.clients[0].is_connected and env.coord._client is env.clients[0]
+    assert (await env.coord.poll())["index"] == b"\x07" and len(env.clients) == 1
+
+
+async def test_read_of_unknown_characteristic_is_a_clear_error(env):
+    with pytest.raises(ValueError, match="no characteristic nope"):
+        await env.coord.read("nope")
+    assert env.clients == []
+
+
+async def test_read_returns_value_and_times_out(env, monkeypatch):
+    await env.coord.poll()
+    assert await env.coord.read(INDEX) == b"\x07"
+    monkeypatch.setattr(mod, "REQUEST_TIMEOUT", mod.timedelta(seconds=0.05))
+    env.clients[0].hang_reads = True
+    with pytest.raises(TimeoutError):
+        await env.coord.read(INDEX)
+    assert not env.clients[0].is_connected
+
+
+async def test_shutdown_does_not_wait_for_a_connect_in_progress(env):
+    env.connect_gate = asyncio.Event()             # the connect never finishes
+    poll = asyncio.ensure_future(env.coord.poll())
+    while not env.connecting:
+        await asyncio.sleep(0)
+    await asyncio.wait_for(env.coord.shutdown(), 1)
+    with pytest.raises(UpdateFailed):              # an ordinary failure, not a cancellation
+        await poll
+    assert env.clients == [] and env.coord._connect_task is None
+
+
+async def test_cancelling_a_poll_cancels_its_connect(env):
+    env.connect_gate = asyncio.Event()
+    poll = asyncio.ensure_future(env.coord.poll())
+    while not env.connecting:
+        await asyncio.sleep(0)
+    connect = env.coord._connect_task
+    poll.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await poll
+    await asyncio.sleep(0)
+    assert connect.cancelled() and env.coord._connect_task is None
+    env.connect_gate = None
+    assert (await env.coord.poll())["zone"] == b"\x00"   # not left closed or locked
+
+
+async def test_slow_disconnect_is_left_to_finish(env, monkeypatch):
+    monkeypatch.setattr(mod, "DISCONNECT_TIMEOUT", mod.timedelta(seconds=0.05))
+    await env.coord.poll()
+    a = env.clients[0]
+    gate = asyncio.Event()
+    original = a.disconnect
+    async def slow():
+        await gate.wait()
+        await original()
+    a.disconnect = slow
+    await asyncio.wait_for(env.coord._drop_client(a), 1)   # stops waiting...
+    assert a.is_connected and len(env.coord._disconnect_tasks) == 1
+    gate.set()                                             # ...but was not cancelled
+    await asyncio.gather(*env.coord._disconnect_tasks)
+    await asyncio.sleep(0)
+    assert not a.is_connected and not env.coord._disconnect_tasks
+
+
+async def test_missing_characteristic_is_a_bug_not_a_dead_link(env, caplog):
+    cleared = []
+    def prepare(client):
+        async def read(uuid):
+            raise BleakCharacteristicNotFoundError(uuid)
+        async def clear_cache():
+            cleared.append(client)
+        client.read_gatt_char = read
+        client.clear_cache = clear_cache
+    env.prepare = prepare
+    with caplog.at_level(logging.ERROR), pytest.raises(ExceptionGroup):
+        await env.coord.poll()
+    assert cleared == [env.clients[0]] and not env.clients[0].is_connected
+    assert any(r.exc_info for r in caplog.records)
+    with pytest.raises(UpdateFailed):                # and it still backs off
+        await env.coord.poll()
+    assert len(env.clients) == 1
+
+
+async def test_link_check_skips_characteristics_that_opt_out(env):
+    await env.coord.poll()
+    env.coord._gatt.services[0].characteristics[0].link_check = False
+    reads = env.clients[0].reads
+    expire_link_check(env.coord)
+    await env.coord.poll()
+    assert env.clients[0].reads == reads
+
+
+def test_the_login_status_is_not_part_of_the_link_check():
+    """Guards the const.py entry, without importing const (it needs Home Assistant)."""
+    source = (Path(__file__).resolve().parent.parent / "const.py").read_text()
+    entry = source[source.index("38f63145"):]
+    entry = entry[:entry.index("),")]
+    assert "link_check=False" in entry
+
+
+def make_runtime_data(coord, forced=True):
+    return types.SimpleNamespace(
+        address="AA:BB",
+        ble_coordinator=coord,
+        password=types.SimpleNamespace(value="secret"),
+        force_zone_on=[forced] + [False] * 5,
+        update_coordinator=types.SimpleNamespace(async_update_listeners=lambda: None),
+    )
+
+
+async def test_write_loop_stays_quiet_once_unloaded(env, caplog):
+    runtime_data = make_runtime_data(env.coord)
+    await env.coord.shutdown()
+    state = {}
+    with caplog.at_level(logging.WARNING):
+        await taco_init._loop(state, runtime_data)
+    assert not caplog.records and state == {}
+    assert runtime_data.force_zone_on[0] is True and env.clients == []
+
+
+async def test_write_loop_failure_during_unload_does_not_give_up(env, caplog, monkeypatch):
+    runtime_data = make_runtime_data(env.coord)
+    async def send(actions, coord):
+        await coord.shutdown()                     # unloaded while the write was under way
+        raise BleakError("was shut down")
+    monkeypatch.setattr(taco_init, "_send_write_requests", send)
+    state = {taco_init._FAILURES_KEY: taco_init._MAX_WRITE_ATTEMPTS - 1}
+    with caplog.at_level(logging.WARNING):
+        await taco_init._loop(state, runtime_data)
+    assert not caplog.records and runtime_data.force_zone_on[0] is True
+
+
+async def test_password_write_failing_on_the_link_is_not_an_auth_failure(env):
+    password = types.SimpleNamespace(value="secret")
+    env.connect_error = BleakError("unreachable")
+    with pytest.raises(ConfigEntryNotReady):
+        await taco_init._validate_password(password, env.coord)
+    with pytest.raises(ConfigEntryAuthFailed):       # too long is still an auth problem
+        await taco_init._validate_password(types.SimpleNamespace(value="x" * 21), env.coord)
+

@@ -62,6 +62,10 @@ _TACO_SERVICES = [
                 properties=[Property.READ, Property.NOTIFY],
                 read_action=ReadAction.SUBSCRIBE,
                 read_transform=read_device_status_transform,
+                # The login state. Not known whether reading it over and over
+                # has any effect on the session, and nothing shows it anyway,
+                # so leave it out of the routine link check.
+                link_check=False,
             ),
             Characteristic(
                 uuid="38f63146-02b6-403c-810c-7e1253f474eb",
