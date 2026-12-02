@@ -102,12 +102,13 @@ async def _validate_ping(ble_coordinator: BleDataUpdateCoordinator):
     except ConfigEntryNotReady:
         raise
     except Exception as err:
-        if isinstance(err, UpdateFailed) or is_connection_error(err):
-            # The device is not reachable right now, try again later.
-            raise ConfigEntryNotReady(describe_error(err)) from err
-        # Anything else is a bug. Retrying would only hide it, let Home
-        # Assistant report it.
-        raise
+        if not (isinstance(err, UpdateFailed) or is_connection_error(err)):
+            # Not just the device being out of reach. Home Assistant logs
+            # nothing but a debug line for a setup that is not ready, so
+            # say what happened here. Still try again later: it may be a
+            # one off (a short read, services cached from older firmware).
+            _LOGGER.exception("Unexpected error while checking the connection")
+        raise ConfigEntryNotReady(describe_error(err)) from err
 
 
 async def _validate_password(password: MaskedString | None, ble_coordinator: BleDataUpdateCoordinator):
@@ -124,14 +125,16 @@ async def _validate_password(password: MaskedString | None, ble_coordinator: Ble
     try:
         await ble_coordinator.write([WriteRequest(PROVIDE_PASSWORD, extra=password)])
     except NotConnectedError as err:
-        # There is no connection, which says nothing about the password, and
-        # the device never got it. Try the setup again later, rather than
-        # asking the user to enter the password again.
+        # There was no connection to send it over, so the device never got
+        # the password. Try the setup again later, rather than asking the
+        # user to enter the password again.
         raise ConfigEntryNotReady(describe_error(err)) from err
     except Exception as err:
-        # Anything else, including a write the device rejected or did not
-        # answer in time, must not be retried automatically: every attempt
-        # may count towards the device locking out.
+        # Anything else must not be retried automatically, because the
+        # device may have received the password, and every attempt may count
+        # towards it locking out. That goes for a write it rejected or did
+        # not answer in time, and just as much for one where the link
+        # dropped part way.
         raise ConfigEntryAuthFailed(describe_error(err)) from err
 
     # Only report the login state for now, rather than failing setup,

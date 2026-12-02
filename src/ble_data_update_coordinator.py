@@ -75,6 +75,13 @@ def is_connection_error(err: BaseException) -> bool:
     )
 
 
+def _contains_connection_error(err: BaseException) -> bool:
+    """Whether the error is, or a TaskGroup's group contains, a broken link."""
+    if isinstance(err, BaseExceptionGroup):
+        return any(_contains_connection_error(inner) for inner in err.exceptions)
+    return is_connection_error(err)
+
+
 def _contains_error(err: BaseException, kind: type | tuple[type, ...]) -> bool:
     """Whether the error is, or a TaskGroup's group contains, an error of that kind."""
     if isinstance(err, BaseExceptionGroup):
@@ -83,10 +90,12 @@ def _contains_error(err: BaseException, kind: type | tuple[type, ...]) -> bool:
 
 
 class NotConnectedError(BleakError):
-    """There is no connection to the device: it could not be made, or it is gone.
+    """There was no connection to send the request over, so the device never got it.
 
-    As opposed to a request that failed on a connection that is still up,
-    where the device may well have received it.
+    Only raised where that is certain: the connection could not be made, or
+    the client was already disconnected before the request went out. A
+    request that failed part way (even because the link dropped under it)
+    is not this, since the device may well have received it.
     """
 
 
@@ -162,7 +171,7 @@ async def _read_gatt(
     characteristic: Characteristic,
     handler: Callable,
     quiet: bool = False,
-) -> _GattReadResult:
+) -> None:
     """Send the client a read gatt request for the characteristic.
 
     Quiet reads (the routine link check) log at debug rather than info.
@@ -245,6 +254,8 @@ class BleDataUpdateCoordinator:
         # The connect in progress, so unload can cancel it rather than wait
         # for every retry to run out.
         self._connect_task: asyncio.Task | None = None
+        # Whether the last poll failed, see poll.
+        self._last_poll_failed = False
         # Disconnects still running after we stopped waiting for them.
         self._disconnect_tasks: set[asyncio.Task] = set()
 
@@ -602,13 +613,19 @@ class BleDataUpdateCoordinator:
                     f"The connection to {self._ble_device.address} was shut down"
                 ) from err
             if not is_connection_error(err):
-                # A bug rather than a dead link, Home Assistant logs it. The
-                # link did answer, so only reconnect if that can help, and
-                # don't run into the same bug again on every poll.
+                # A bug in handling what was read (or part of it). Log it
+                # here and carry on, rather than fail the poll: that would
+                # make every entity unavailable for a moment, once a minute.
+                self._log_failure("Failed to check the link to device", err)
+                # And don't run into the same bug again on every poll.
                 self._link_checked_at = time.monotonic()
                 if await self._forget_stale_services(client, err):
+                    # A characteristic is missing, reconnect to rediscover.
                     await self._drop_client(client)
-                raise
+                    return await self.setup()
+                if not _contains_connection_error(err):
+                    return client
+                # Some of the reads did fail on the link, so it is dead too.
             _LOGGER.warning(
                 "The connection to device %s stopped responding, reconnecting: %s",
                 self._ble_device.address,
@@ -629,18 +646,24 @@ class BleDataUpdateCoordinator:
         of an "Unexpected error" with a traceback on every failed attempt.
         """
         try:
-            return await self._poll()
+            data = await self._poll()
         except Exception as err:
-            if is_connection_error(err) and self._closed:
+            if is_connection_error(err) and self._closed and not self._last_poll_failed:
                 # Unloaded while this poll was under way. Nobody is listening
                 # anymore, and it is not a failure worth an error in the log.
+                # (If polls were already failing, carry on failing: Home
+                # Assistant only logs the change, and "recovered" would be
+                # just as wrong.)
                 return {}
+            self._last_poll_failed = True
             if is_connection_error(err):
                 raise UpdateFailed(
                     f"Bluetooth connection to {self._ble_device.address} failed: "
                     f"{describe_error(err)}"
                 ) from err
             raise
+        self._last_poll_failed = False
+        return data
 
     async def _poll(self) -> dict[str, any]:
         _LOGGER.debug("Polling for new data for device %s", self._ble_device.address)
@@ -716,18 +739,12 @@ class BleDataUpdateCoordinator:
         """Log a failed write or read, and drop the client if the failure is about the link.
 
         Only a failed request says anything about the link. A bug in a
-        transform, say, is no reason to disconnect. Raises NotConnectedError
-        in place of the error when the link turns out to be gone, so callers
-        can tell that from a request the device rejected or never answered.
+        transform, say, is no reason to disconnect.
         """
         self._log_failure(message, err)
         stale = await self._forget_stale_services(client, err)
-        if not (stale or is_connection_error(err)):
-            return
-        gone = not client.is_connected
-        await self._drop_client(client)
-        if gone and not isinstance(err, NotConnectedError) and is_connection_error(err):
-            raise NotConnectedError(describe_error(err)) from err
+        if stale or is_connection_error(err):
+            await self._drop_client(client)
 
     async def read(self, uuid: str) -> any:
         """Read one characteristic now and return its transformed value."""

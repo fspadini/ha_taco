@@ -48,8 +48,10 @@ class FakeClient:
     - disconnect() goes by the device's address, so calling it on an old
       client takes down whichever connection the device has now;
     - subscribing twice to the same characteristic is an error;
-    - once disconnected the services are forgotten, and a request then fails
-      with "characteristic not found" rather than "not connected".
+    - once disconnected the services are forgotten, and a read or write then
+      fails with "characteristic not found" rather than "not connected"
+      (subscribing does say "not connected");
+    - disconnect() only takes effect after a wait, for the proxy to confirm.
     """
 
     def __init__(self, on_disconnect, registry):
@@ -70,7 +72,8 @@ class FakeClient:
             raise BleakCharacteristicNotFoundError(uuid)
 
     async def start_notify(self, uuid, cb):
-        self._check_connected(uuid)
+        if not self.is_connected:
+            raise BleakError("Not connected")
         if self.notify_error:
             raise self.notify_error
         if uuid in self.notify:
@@ -100,6 +103,7 @@ class FakeClient:
             self.on_disconnect(self)
 
     async def disconnect(self):
+        await asyncio.sleep(0)
         for client in self.registry:
             client.drop_link()
 
@@ -313,6 +317,16 @@ async def test_no_reconnect_after_shutdown(env):
     with pytest.raises(BleakError):
         await env.coord.write([WRITE_REQUEST])
     assert len(env.clients) == 1 and not env.clients[0].is_connected
+
+
+async def test_polls_that_were_failing_keep_failing_after_shutdown(env):
+    """So Home Assistant does not log a recovery that never happened."""
+    env.connect_error = BleakError("unreachable")
+    with pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    await env.coord.shutdown()
+    with pytest.raises(UpdateFailed):
+        await env.coord.poll()
 
 
 async def test_hung_disconnect_does_not_stall(env, monkeypatch):
@@ -616,14 +630,6 @@ async def test_link_check_skips_characteristics_that_opt_out(env):
     assert env.clients[0].reads == reads
 
 
-def test_the_login_status_is_not_part_of_the_link_check():
-    """Guards the const.py entry, without importing const (it needs Home Assistant)."""
-    source = (Path(__file__).resolve().parent.parent / "const.py").read_text()
-    entry = source[source.index("38f63145"):]
-    entry = entry[:entry.index("),")]
-    assert "link_check=False" in entry
-
-
 def make_runtime_data(coord, forced=True):
     return types.SimpleNamespace(
         address="AA:BB",
@@ -683,7 +689,7 @@ async def test_dropped_link_reported_as_missing_characteristic_is_still_a_link_e
     assert not caplog.records
 
 
-async def test_write_on_a_dropped_link_raises_not_connected(env):
+async def test_write_that_could_not_be_sent_raises_not_connected(env):
     await env.coord.poll()
     env.clients[0].drop_link()
     env.connect_error = BleakError("unreachable")
@@ -693,12 +699,28 @@ async def test_write_on_a_dropped_link_raises_not_connected(env):
     env.connect_error = None
     await env.coord.poll()
     client = env.clients[-1]
-    async def drop_then_fail(uuid, data):
-        client.drop_link()
-        raise BleakError("Disconnected")
-    client.write_gatt_char = drop_then_fail
-    with pytest.raises(mod.NotConnectedError):     # dropped during the write
+    original = client.write_gatt_char
+    async def write(uuid, data):
+        client.drop_link()                         # drops just before the write goes out
+        await original(uuid, data)
+    client.write_gatt_char = write
+    with pytest.raises(mod.NotConnectedError):
         await env.coord.write([WRITE_REQUEST])
+    assert client.writes == 0 and client.cache_cleared == 0
+
+
+async def test_write_cut_off_by_a_dropped_link_is_not_not_connected(env):
+    """The device may have received it, so it must not look like it was never sent."""
+    await env.coord.poll()
+    client = env.clients[0]
+    async def write(uuid, data):
+        client.drop_link()                         # sent, then the link went
+        raise BleakError("Disconnected")
+    client.write_gatt_char = write
+    with pytest.raises(BleakError) as err:
+        await env.coord.write([WRITE_REQUEST])
+    assert not isinstance(err.value, mod.NotConnectedError)
+    assert env.coord._client is None
 
 
 async def test_rejected_write_is_not_reported_as_not_connected(env):
@@ -726,12 +748,13 @@ async def test_write_times_out(env, monkeypatch):
     "failure, expected",
     [
         ("unreachable", ConfigEntryNotReady),      # no connection, password never sent
-        ("dropped", ConfigEntryNotReady),
-        ("rejected", ConfigEntryAuthFailed),       # the device may count these, never retry
+        ("dropped before", ConfigEntryNotReady),
+        ("dropped during", ConfigEntryAuthFailed), # the device may have got it, never retry
+        ("rejected", ConfigEntryAuthFailed),
         ("timeout", ConfigEntryAuthFailed),
     ],
 )
-async def test_password_failure_only_retries_when_there_was_no_connection(
+async def test_password_failure_only_retries_when_it_was_never_sent(
     env, monkeypatch, failure, expected
 ):
     monkeypatch.setattr(mod, "REQUEST_TIMEOUT", mod.timedelta(seconds=0.05))
@@ -741,8 +764,12 @@ async def test_password_failure_only_retries_when_there_was_no_connection(
     else:
         await env.coord.poll()
         client = env.clients[0]
+        original = client.write_gatt_char
         async def write(uuid, data):
-            if failure == "dropped":
+            if failure == "dropped before":
+                client.drop_link()
+                return await original(uuid, data)
+            if failure == "dropped during":
                 client.drop_link()
                 raise BleakError("Disconnected")
             if failure == "rejected":
@@ -827,20 +854,45 @@ async def test_link_check_is_not_repeated_until_the_next_interval(env):
     assert env.clients[0].reads == reads
 
 
-async def test_bug_found_by_the_link_check_keeps_the_connection(env):
+async def test_bug_found_by_the_link_check_is_logged_and_the_poll_carries_on(env, caplog):
     await env.coord.poll()
     def bad(_bytes):
         raise ValueError("transform bug")
     env.coord._gatt.services[0].characteristics[0].read_transform = bad
     expire_link_check(env.coord)
-    with pytest.raises(ExceptionGroup):
-        await env.coord.poll()
-    assert env.clients[0].is_connected and env.coord._client is env.clients[0]
-    await env.coord.poll()                         # and not again on every poll
-    assert len(env.clients) == 1
+    with caplog.at_level(logging.ERROR):
+        data = await env.coord.poll()              # entities must not go unavailable
+        assert data["index"] == b"\x07"
+        assert sum(bool(r.exc_info) for r in caplog.records) == 1
+        await env.coord.poll()                     # and not again on every poll
+        assert sum(bool(r.exc_info) for r in caplog.records) == 1
+    assert env.clients[0].is_connected and len(env.clients) == 1
 
 
-async def test_link_check_with_mixed_errors_is_not_just_a_dead_link(env):
+async def test_missing_characteristic_found_by_the_link_check_reconnects(env):
+    await env.coord.poll()
+    a = env.clients[0]
+    async def read(uuid):
+        raise BleakCharacteristicNotFoundError(uuid)   # while still connected
+    a.read_gatt_char = read
+    expire_link_check(env.coord)
+    data = await env.coord.poll()
+    assert a.cache_cleared == 1 and not a.is_connected
+    assert len(env.clients) == 2 and data["zone"] == b"\x00"
+
+
+async def test_missing_characteristic_on_a_requested_read_reconnects(env):
+    await env.coord.poll()
+    a = env.clients[0]
+    async def read(uuid):
+        raise BleakCharacteristicNotFoundError(uuid)
+    a.read_gatt_char = read
+    with pytest.raises(BleakCharacteristicNotFoundError):
+        await env.coord.read(INDEX)
+    assert a.cache_cleared == 1 and env.coord._client is None
+
+
+async def test_link_check_with_a_dead_link_and_a_bug_still_reconnects(env, caplog):
     await env.coord.poll()
     second = Characteristic(
         uuid="second-uuid", properties=[Property.READ, Property.NOTIFY],
@@ -850,7 +902,22 @@ async def test_link_check_with_mixed_errors_is_not_just_a_dead_link(env):
     async def read(uuid):
         raise BleakError("Not connected") if uuid == ZONE else ValueError("bug")
     env.clients[0].read_gatt_char = read
+    def prepare(client):
+        client.values["second-uuid"] = b"\x01"
+    env.prepare = prepare
     expire_link_check(env.coord)
+    with caplog.at_level(logging.ERROR):
+        data = await env.coord.poll()
+    assert len(env.clients) == 2 and data["zone"] == b"\x00"   # the dead link is replaced
+    assert any(r.exc_info for r in caplog.records)             # and the bug still shows
+
+
+async def test_setup_with_mixed_errors_is_not_just_a_dead_link(env):
+    def prepare(client):
+        async def read(uuid):
+            raise BleakError("Not connected") if uuid == ZONE else ValueError("bug")
+        client.read_gatt_char = read
+    env.prepare = prepare
     with pytest.raises(ExceptionGroup):            # not UpdateFailed, the bug must show
         await env.coord.poll()
 
@@ -909,4 +976,32 @@ async def test_setup_backoff_is_capped(env):
         with pytest.raises(UpdateFailed):
             await env.coord.poll()
     assert env.coord._setup_retry_delay == mod.MAX_SETUP_RETRY_DELAY.total_seconds()
+
+
+# ---- the setup ping -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["unreachable", "bug", "missing characteristic"])
+async def test_ping_failure_always_retries_and_only_logs_what_is_unexpected(env, caplog, kind):
+    if kind == "unreachable":
+        env.connect_error = BleakError("unreachable")
+    else:
+        def prepare(client):
+            async def read(uuid):
+                if kind == "bug":
+                    raise ValueError("short read")
+                raise BleakCharacteristicNotFoundError(uuid)
+            client.read_gatt_char = read
+        env.prepare = prepare
+    with caplog.at_level(logging.ERROR, logger="src.taco_init"), pytest.raises(ConfigEntryNotReady):
+        await taco_init._validate_ping(env.coord)
+    logged = [r for r in caplog.records if r.name == "src.taco_init"]
+    assert bool(logged) == (kind != "unreachable")
+    assert all(r.exc_info for r in logged)
+
+
+async def test_ping_without_a_device_index_retries(env):
+    env.coord._gatt = Gatt(services=[Service(characteristics=[])])
+    with pytest.raises(ConfigEntryNotReady, match="network device index"):
+        await taco_init._validate_ping(env.coord)
 

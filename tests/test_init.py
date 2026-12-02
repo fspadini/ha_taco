@@ -19,7 +19,7 @@ from types import MappingProxyType
 from unittest.mock import AsyncMock
 
 import pytest
-from bleak.exc import BleakError
+from bleak.exc import BleakCharacteristicNotFoundError, BleakError
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CoreState, HomeAssistant
@@ -45,6 +45,7 @@ ha_taco = sys.modules.get("ha_taco") or _load_integration()
 from ha_taco import const  # noqa: E402
 from ha_taco.src import ble_data_update_coordinator as mod  # noqa: E402
 from ha_taco.src import taco_init  # noqa: E402
+from ha_taco.src import ble_config_flow  # noqa: E402
 
 
 def uuid_of(name):
@@ -91,7 +92,11 @@ class FakeClient:
 
     def _maybe_fail(self, operation, uuid):
         if not self.is_connected:
-            raise BleakError("Not connected")
+            # As the ESPHome proxy backend does: the services are forgotten
+            # on disconnect, so reads and writes cannot find theirs.
+            if operation == "notify":
+                raise BleakError("Not connected")
+            raise BleakCharacteristicNotFoundError(uuid)
         if self.device.fail and (err := self.device.fail(operation, uuid)):
             raise err
 
@@ -107,7 +112,8 @@ class FakeClient:
 
     async def write_gatt_char(self, uuid, data):
         await asyncio.sleep(0)
-        self.device.writes.append((uuid, bytes(data)))
+        if self.is_connected:
+            self.device.writes.append((uuid, bytes(data)))   # it reached the device
         self._maybe_fail("write", uuid)
 
     async def clear_cache(self):
@@ -318,3 +324,146 @@ async def test_link_drop_is_one_error_and_one_recovery(harness, caplog):
     assert len(errors) == 1 and not errors[0].exc_info
     assert "Error fetching ha_taco AA:BB:CC:DD:EE:FF data" in errors[0].getMessage()
     assert sum("recovered" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("how", ["link drops after the write", "rejected, then disconnected"])
+async def test_password_cut_off_by_a_dropped_link_is_not_resent(harness, monkeypatch, how):
+    """The device got the password, so setting up again must not send it again."""
+    monkeypatch.setattr(harness.entry, "async_start_reauth", lambda *args, **kwargs: None)
+    password = uuid_of("password")
+
+    def fail(operation, uuid):
+        if (operation, uuid) != ("write", password):
+            return None
+        harness.device.drop_link()
+        return BleakError("Disconnected" if how.startswith("link") else "Write not permitted")
+
+    harness.device.fail = fail
+    await harness.setup()
+    assert harness.entry.state is ConfigEntryState.SETUP_ERROR   # not SETUP_RETRY
+    assert len(harness.device.password_writes()) == 1
+    assert not harness.device.live()
+
+
+async def test_bug_during_the_setup_ping_is_logged_and_retried(harness, caplog):
+    zone_count = uuid_of("networkZoneCount")
+    harness.device.values[zone_count] = bytes(3)      # a short read, the transform raises
+    with caplog.at_level(logging.ERROR):
+        await harness.setup()
+    assert harness.entry.state is ConfigEntryState.SETUP_RETRY   # not a permanent error
+    assert any(r.exc_info for r in caplog.records)
+    assert not harness.device.live()
+
+    harness.device.values[zone_count] = bytes(19) + bytes([6])   # a one off
+    harness.entry.async_cancel_retry_setup()
+    await harness.setup()
+    assert harness.entry.state is ConfigEntryState.LOADED
+
+
+async def test_unload_stops_the_write_loop_and_the_polling(harness, monkeypatch):
+    ticks = []
+    original_loop = taco_init._loop
+    async def counting_loop(state, runtime_data):
+        ticks.append(runtime_data)
+        return await original_loop(state, runtime_data)
+    monkeypatch.setattr(taco_init, "_loop", counting_loop)
+
+    await harness.setup()
+    update_coordinator = harness.entry.runtime_data.update_coordinator
+    update_coordinator.async_add_listener(lambda: None)   # as entities do, starts the polling
+    await asyncio.sleep(1.2)
+    assert ticks
+
+    assert await harness.unload()
+    ticks.clear()
+    polls = []
+    monkeypatch.setattr(update_coordinator, "update_method", lambda: polls.append(1))
+    await asyncio.sleep(2.2)
+    assert not ticks, "the write loop is still running"
+    assert not polls, "the update coordinator is still polling"
+
+
+async def test_failed_setup_stops_the_polling(harness, monkeypatch):
+    harness.forward.side_effect = RuntimeError("platform broke")
+    await harness.setup()
+    update_coordinator = harness.entry.runtime_data.update_coordinator
+    polls = []
+    async def poll():
+        polls.append(1)
+        return {}
+    monkeypatch.setattr(update_coordinator, "update_method", poll)
+    update_coordinator.async_add_listener(lambda: None)
+    await asyncio.sleep(2.2)
+    assert not polls, "the update coordinator of the failed setup is still polling"
+
+
+async def test_cancelled_setup_cleans_up(harness, monkeypatch):
+    reached = asyncio.Event()
+    async def never_finishes(*args, **kwargs):
+        reached.set()
+        await asyncio.sleep(3600)
+    harness.forward.side_effect = never_finishes
+
+    setup = asyncio.ensure_future(harness.setup())
+    await asyncio.wait_for(reached.wait(), 5)
+    assert len(harness.device.live()) == 1
+    setup.cancel()
+    await asyncio.wait({setup}, timeout=5)        # Home Assistant may absorb the cancellation
+    assert setup.done()
+    assert not harness.device.live()
+    assert harness.entry.runtime_data.ble_coordinator.is_closed
+
+
+async def test_update_coordinator_is_tied_to_the_entry_and_polls_on_its_own(harness, caplog):
+    await harness.setup()
+    update_coordinator = harness.entry.runtime_data.update_coordinator
+    assert update_coordinator.config_entry is harness.entry
+    # poll sets the connection up itself, a setup_method would bypass its error handling
+    assert update_coordinator.setup_method is None
+
+    seen = []
+    update_coordinator.async_add_listener(
+        lambda: seen.append(update_coordinator.last_update_success)
+    )
+    with caplog.at_level(logging.WARNING):
+        harness.device.connect_error = BleakError("unreachable")
+        harness.device.drop_link()
+        await asyncio.sleep(2.5)                  # the scheduled 1 second polling notices
+        assert seen and seen[-1] is False
+        harness.device.connect_error = None
+        await asyncio.sleep(2.5)
+        assert seen[-1] is True
+        assert await harness.unload()             # with the polling under way
+    assert len(problems(caplog)) == 1, problems(caplog)   # just the one "Error fetching"
+    assert not harness.device.live()
+
+
+def test_the_login_status_is_not_part_of_the_link_check():
+    status = next(
+        characteristic
+        for service in const.taco_gatt.services
+        for characteristic in service.characteristics
+        if characteristic.name == "status"
+    )
+    assert status.link_check is False
+
+
+@pytest.mark.parametrize("step", ["reauth", "reconfigure"])
+async def test_reauth_and_reconfigure_abort_when_the_device_is_not_in_sight(monkeypatch, step):
+    """Rather than fail with a StopIteration."""
+    entry = types.SimpleNamespace(
+        data={"ble_config_device_address": BLE_DEVICE.address}, unique_id=BLE_DEVICE.address
+    )
+    flow = ha_taco.config_flow.TacoConfigFlow()
+    flow.hass = None
+    monkeypatch.setattr(flow, f"_get_{step}_entry", lambda: entry)
+    monkeypatch.setattr(ble_config_flow, "async_discovered_service_info", lambda hass, connectable: [])
+    result = await getattr(flow, f"async_step_{step}")()
+    assert result["type"] == "abort" and result["reason"] == "no_devices_found"
+
+    info = types.SimpleNamespace(address=BLE_DEVICE.address)
+    monkeypatch.setattr(
+        ble_config_flow, "async_discovered_service_info", lambda hass, connectable: [info]
+    )
+    assert flow._discovery_info_for(entry) is info
+
