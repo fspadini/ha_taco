@@ -49,6 +49,11 @@ class Characteristic:
 
     write_transform: WriteTransform = lambda _a, _b: None
 
+    # Whether a SUBSCRIBE characteristic may also be re-read every so often
+    # to check the connection still works. Turn off for anything where a
+    # read is more than a harmless look at the current value.
+    link_check: bool = True
+
 
 @dataclass
 class Service:

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import logging
 
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.exceptions import (ConfigEntryAuthFailed, ConfigEntryNotReady)
 from homeassistant.core import HomeAssistant
 
@@ -21,7 +22,12 @@ from .taco_gatt_read_transform import (
     ZoneInfo,
     NETWORK_DEVICE_INDEX
 )
-from .ble_data_update_coordinator import BleDataUpdateCoordinator
+from .ble_data_update_coordinator import (
+    BleDataUpdateCoordinator,
+    NotConnectedError,
+    describe_error,
+    is_connection_error,
+)
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -86,13 +92,27 @@ async def _validate_ping(ble_coordinator: BleDataUpdateCoordinator):
         results = await ble_coordinator.poll()
         network_device_index = results.get(NETWORK_DEVICE_INDEX)
         if network_device_index is None:
-            raise Exception("Could not get network device index, is the device online and connected?")
+            raise ConfigEntryNotReady(
+                "Could not get network device index, is the device online and connected?"
+            )
 
         # In theory we should be able to make this write request prior to sending the password
         # Since it is just a ping. However, if a bug report comes in then we may need to remove the write.
         await ble_coordinator.write([WriteRequest(PING_NETWORK_DEVICE_INDEX, extra=network_device_index)])
+    except ConfigEntryNotReady:
+        raise
     except Exception as err:
-        raise ConfigEntryNotReady(err) from err
+        if not (isinstance(err, UpdateFailed) or is_connection_error(err)):
+            # Not just the device being out of reach. Home Assistant logs
+            # nothing but a debug line for a setup that is not ready, so
+            # say so here (the traceback is already in the log, from where
+            # it went wrong). Still try again later: it may be a one off
+            # (a short read, services cached from older firmware).
+            _LOGGER.error(
+                "Unexpected error while checking the connection, will try again: %s",
+                describe_error(err),
+            )
+        raise ConfigEntryNotReady(describe_error(err)) from err
 
 
 async def _validate_password(password: MaskedString | None, ble_coordinator: BleDataUpdateCoordinator):
@@ -108,8 +128,18 @@ async def _validate_password(password: MaskedString | None, ble_coordinator: Ble
 
     try:
         await ble_coordinator.write([WriteRequest(PROVIDE_PASSWORD, extra=password)])
+    except NotConnectedError as err:
+        # There was no connection to send it over, so the device never got
+        # the password. Try the setup again later, rather than asking the
+        # user to enter the password again.
+        raise ConfigEntryNotReady(describe_error(err)) from err
     except Exception as err:
-        raise ConfigEntryAuthFailed(err) from err
+        # Anything else must not be retried automatically, because the
+        # device may have received the password, and every attempt may count
+        # towards it locking out. That goes for a write it rejected or did
+        # not answer in time, and just as much for one where the link
+        # dropped part way.
+        raise ConfigEntryAuthFailed(describe_error(err)) from err
 
     # Only report the login state for now, rather than failing setup,
     # so sensors keep working while the status flags are confirmed.
@@ -168,13 +198,16 @@ async def _send_write_requests(
         len(actions),
         actions,
     )
-    for action in actions:
-        if action.action == PROVIDE_PASSWORD:
-            await _authenticate(action.extra, ble_coordinator)
-            continue
-        if action.action == FORCE_ZONE_ON:
-            await _select_device(ble_coordinator)
-        await ble_coordinator.write([action])
+    # As one session, so polling does not reconnect in the middle of it. That
+    # would fail the rest, and the retry would send the password once more.
+    async with ble_coordinator.session_lock:
+        for action in actions:
+            if action.action == PROVIDE_PASSWORD:
+                await _authenticate(action.extra, ble_coordinator)
+                continue
+            if action.action == FORCE_ZONE_ON:
+                await _select_device(ble_coordinator)
+            await ble_coordinator.write([action])
 
 
 _PREVIOUS_ACTIONS_KEY = "previous_actions"
@@ -202,6 +235,9 @@ async def _loop(state: dict, runtime_data: TacoRuntimeData):
     # 5 minutes. So we need to repeatedly send it the same commands
     # over and over again to keep it awake and acting like we want.
 
+    if runtime_data.ble_coordinator.is_closed:
+        return  # Unloading.
+
     actions = _create_write_requests(runtime_data)
     if not actions:
         state.clear()
@@ -222,10 +258,16 @@ async def _loop(state: dict, runtime_data: TacoRuntimeData):
     try:
         await _send_write_requests(actions, runtime_data.ble_coordinator)
     except TacoNotAuthenticated as err:
+        if runtime_data.ble_coordinator.is_closed:
+            return
         # Don't retry, every retry is another password attempt.
         _give_up(state, runtime_data, f"{err}, check the password")
         return
     except Exception as err:  # Retry later, rather than every second.
+        if runtime_data.ble_coordinator.is_closed:
+            # Unloaded while this write was under way, which is not the
+            # write failing. Leave the switches alone and say nothing.
+            return
         failures = state.get(_FAILURES_KEY, 0) + 1
         if failures >= _MAX_WRITE_ATTEMPTS:
             _give_up(state, runtime_data, f"{err} (after {failures} attempts)")

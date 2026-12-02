@@ -206,13 +206,8 @@ class BleConfigFlow(config_entries.ConfigFlow):
     ) -> ConfigFlowResult:
         """Perform reauth upon an API authentication error."""
 
-        address = self._get_reauth_entry().runtime_data.address
-        self._discovery_info = next(
-            di
-            for di in async_discovered_service_info(self.hass, False)
-            if di.address == address
-        )
-
+        # Don't look the device up yet. It may well be out of sight right
+        # now, and aborting here would leave the user without any prompt.
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
@@ -224,6 +219,11 @@ class BleConfigFlow(config_entries.ConfigFlow):
                 step_id="reauth_confirm",
                 data_schema=vol.Schema({}),
             )
+
+        self._discovery_info = self._discovery_info_for(self._get_reauth_entry())
+        if not self._discovery_info:
+            return self.async_abort(reason="no_devices_found")
+
         return await self.async_step_confirm()
 
     async def async_step_reconfigure(
@@ -231,11 +231,29 @@ class BleConfigFlow(config_entries.ConfigFlow):
     ) -> ConfigFlowResult:
         """Step that lets a user reconfigure their device."""
 
-        address = self._get_reconfigure_entry().runtime_data.address
-        self._discovery_info = next(
-            di
-            for di in async_discovered_service_info(self.hass, False)
-            if di.address == address
+        self._discovery_info = self._discovery_info_for(
+            self._get_reconfigure_entry()
         )
+        if not self._discovery_info:
+            return self.async_abort(reason="no_devices_found")
 
         return await self.async_step_confirm()
+
+    def _discovery_info_for(self, entry: config_entries.ConfigEntry) -> BluetoothServiceInfoBleak | None:
+        """The latest advertisement of an entry's device, None if it is not in sight.
+
+        Which is quite possible when reauthenticating: the device being out
+        of reach is one way to end up here. The address comes from the entry
+        itself, since an entry whose setup failed has no runtime data.
+        """
+        address = entry.data.get(BLE_CONF_DEVICE_ADDRESS) or entry.unique_id
+        if not address:
+            return None
+        return next(
+            (
+                di
+                for di in async_discovered_service_info(self.hass, False)
+                if di.address.upper() == address.upper()
+            ),
+            None,
+        )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from homeassistant.const import Platform
@@ -59,9 +60,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: TacoConfigEntry) -> bool
     update_coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
-        name=DOMAIN,
+        # With the address, so the two controllers can be told apart in the log.
+        name=f"{DOMAIN} {address}",
+        config_entry=entry,
+        # No setup_method, poll sets the connection up itself whenever needed,
+        # and reports a broken link the way the coordinator expects.
         update_method=ble_coordinator.poll,
-        setup_method=ble_coordinator.setup,
         update_interval=ble_coordinator.update_interval,
         always_update=False,
     )
@@ -72,17 +76,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: TacoConfigEntry) -> bool
         ble_coordinator=ble_coordinator,
     )
 
-    # Very important Taco setup.
-    await send_initial_write_requests(entry.runtime_data)
-    entry.runtime_data.remove_listeners = await setup_write_loop(
-        hass, entry.runtime_data
-    )
+    try:
+        # Very important Taco setup.
+        await send_initial_write_requests(entry.runtime_data)
+        entry.runtime_data.remove_listeners = await setup_write_loop(
+            hass, entry.runtime_data
+        )
 
-    # Need to get data now because some of the entry setup will use it.
-    await update_coordinator.async_config_entry_first_refresh()
+        # Need to get data now because some of the entry setup will use it.
+        await update_coordinator.async_config_entry_first_refresh()
 
-    # Subscribe entries.
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        # Subscribe entries.
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except (Exception, asyncio.CancelledError):
+        # Home Assistant does not call async_unload_entry for a setup that
+        # failed, and each retry starts over with new coordinators. So stop
+        # the write loop and close the connection here, or they stay behind,
+        # the connection holding on to one of the proxy's few slots.
+        entry.runtime_data.remove_listeners()
+        await update_coordinator.async_shutdown()
+        await ble_coordinator.shutdown()
+        raise
 
     # Trigger a force read for all the entrys that just subscribed.
     await ble_coordinator.force_data_update()
@@ -92,8 +106,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: TacoConfigEntry) -> bool
 
 async def async_unload_entry(hass: HomeAssistant, entry: TacoConfigEntry) -> bool:
     """Unload a config entry."""
-    await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        # Home Assistant marks the entry as failed to unload, and its
+        # entities may still be there. Leave everything running for them.
+        return False
+
     entry.runtime_data.remove_listeners()
-    await entry.runtime_data.ble_coordinator.shutdown()  # private, meh.
+    await entry.runtime_data.update_coordinator.async_shutdown()
+    await entry.runtime_data.ble_coordinator.shutdown()
 
     return True
