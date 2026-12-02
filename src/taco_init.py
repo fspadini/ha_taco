@@ -105,9 +105,13 @@ async def _validate_ping(ble_coordinator: BleDataUpdateCoordinator):
         if not (isinstance(err, UpdateFailed) or is_connection_error(err)):
             # Not just the device being out of reach. Home Assistant logs
             # nothing but a debug line for a setup that is not ready, so
-            # say what happened here. Still try again later: it may be a
-            # one off (a short read, services cached from older firmware).
-            _LOGGER.exception("Unexpected error while checking the connection")
+            # say so here (the traceback is already in the log, from where
+            # it went wrong). Still try again later: it may be a one off
+            # (a short read, services cached from older firmware).
+            _LOGGER.error(
+                "Unexpected error while checking the connection, will try again: %s",
+                describe_error(err),
+            )
         raise ConfigEntryNotReady(describe_error(err)) from err
 
 
@@ -194,13 +198,16 @@ async def _send_write_requests(
         len(actions),
         actions,
     )
-    for action in actions:
-        if action.action == PROVIDE_PASSWORD:
-            await _authenticate(action.extra, ble_coordinator)
-            continue
-        if action.action == FORCE_ZONE_ON:
-            await _select_device(ble_coordinator)
-        await ble_coordinator.write([action])
+    # As one session, so polling does not reconnect in the middle of it. That
+    # would fail the rest, and the retry would send the password once more.
+    async with ble_coordinator.session_lock:
+        for action in actions:
+            if action.action == PROVIDE_PASSWORD:
+                await _authenticate(action.extra, ble_coordinator)
+                continue
+            if action.action == FORCE_ZONE_ON:
+                await _select_device(ble_coordinator)
+            await ble_coordinator.write([action])
 
 
 _PREVIOUS_ACTIONS_KEY = "previous_actions"

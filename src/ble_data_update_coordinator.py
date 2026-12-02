@@ -112,6 +112,24 @@ async def _request(client: BleakClient, request) -> any:
         if client.is_connected:
             raise
         raise NotConnectedError(f"Not connected ({err})") from err
+    except Exception as err:
+        if client.is_connected or isinstance(err, _CONNECTION_ERRORS):
+            raise
+        # Whatever a client that is no longer connected raises is about the
+        # link, not a bug of ours. (Home Assistant's client, once it has
+        # given up on its Bluetooth adapter, raises an AttributeError.) Not
+        # a NotConnectedError though: this may come after the request went out.
+        raise BleakError(f"Not connected ({type(err).__name__}: {err})") from err
+
+
+def _first_connection_error(err: BaseException) -> BaseException:
+    """The first broken link error in a TaskGroup's group, the error itself if there is none."""
+    if isinstance(err, BaseExceptionGroup):
+        for inner in err.exceptions:
+            found = _first_connection_error(inner)
+            if is_connection_error(found):
+                return found
+    return err
 
 
 def describe_error(err: BaseException) -> str:
@@ -256,6 +274,14 @@ class BleDataUpdateCoordinator:
         self._connect_task: asyncio.Task | None = None
         # Whether the last poll failed, see poll.
         self._last_poll_failed = False
+
+        # Held for a sequence of requests that belongs together, such as
+        # logging in and then sending a command. Polling takes it too, so its
+        # housekeeping (setting up a new connection, checking the link, and
+        # with that possibly dropping the connection) waits for the sequence
+        # to finish. Otherwise the sequence would fail half way and be sent
+        # again, password included.
+        self.session_lock = asyncio.Lock()
         # Disconnects still running after we stopped waiting for them.
         self._disconnect_tasks: set[asyncio.Task] = set()
 
@@ -547,8 +573,11 @@ class BleDataUpdateCoordinator:
         except (Exception, asyncio.CancelledError) as err:
             if isinstance(err, Exception):
                 self._log_failure(step, err)
-                # The connection itself worked, so back off before the next
-                # attempt rather than reconnecting on every poll.
+            if isinstance(err, Exception) and client.is_connected:
+                # The connection itself worked and is still up, so the next
+                # attempt would most likely fail the same way. Back off
+                # rather than reconnect on every poll. (Not when the link
+                # dropped part way: then reconnecting is exactly what helps.)
                 self._setup_retry_delay = min(
                     max(
                         self._setup_retry_delay * 2,
@@ -612,6 +641,18 @@ class BleDataUpdateCoordinator:
                 raise NotConnectedError(
                     f"The connection to {self._ble_device.address} was shut down"
                 ) from err
+            if await self._forget_stale_services(client, err):
+                # A characteristic is missing. Reconnect to rediscover the
+                # services, if it is still missing after that setup says so.
+                _LOGGER.warning(
+                    "Device %s no longer has a characteristic it had, reconnecting "
+                    "to discover its services again: %s",
+                    self._ble_device.address,
+                    describe_error(err),
+                )
+                self._link_checked_at = time.monotonic()
+                await self._drop_client(client)
+                return await self.setup()
             if not is_connection_error(err):
                 # A bug in handling what was read (or part of it). Log it
                 # here and carry on, rather than fail the poll: that would
@@ -619,17 +660,15 @@ class BleDataUpdateCoordinator:
                 self._log_failure("Failed to check the link to device", err)
                 # And don't run into the same bug again on every poll.
                 self._link_checked_at = time.monotonic()
-                if await self._forget_stale_services(client, err):
-                    # A characteristic is missing, reconnect to rediscover.
-                    await self._drop_client(client)
-                    return await self.setup()
                 if not _contains_connection_error(err):
                     return client
                 # Some of the reads did fail on the link, so it is dead too.
-            _LOGGER.warning(
+            # Not a warning: if the reconnect works nobody needs to know,
+            # and if it does not, Home Assistant reports that.
+            _LOGGER.info(
                 "The connection to device %s stopped responding, reconnecting: %s",
                 self._ble_device.address,
-                describe_error(err),
+                describe_error(_first_connection_error(err)),
             )
             await self._drop_client(client)
             return await self.setup()
@@ -666,6 +705,10 @@ class BleDataUpdateCoordinator:
         return data
 
     async def _poll(self) -> dict[str, any]:
+        async with self.session_lock:
+            return await self._poll_in_session()
+
+    async def _poll_in_session(self) -> dict[str, any]:
         _LOGGER.debug("Polling for new data for device %s", self._ble_device.address)
 
         # Does nothing unless we lost connection at some point (or a write

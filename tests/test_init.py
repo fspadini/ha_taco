@@ -202,10 +202,16 @@ async def harness(tmp_path, monkeypatch):
 
 
 def problems(caplog):
+    """Warnings and errors from the integration and from Home Assistant about it.
+
+    Not from anything else: some unrelated library logging a warning should
+    not fail these tests.
+    """
     return [
         f"{record.levelname} {record.name}: {record.getMessage()}"
         for record in caplog.records
         if record.levelno >= logging.WARNING
+        and record.name.startswith(("ha_taco", "homeassistant.config_entries"))
     ]
 
 
@@ -320,7 +326,9 @@ async def test_link_drop_is_one_error_and_one_recovery(harness, caplog):
         harness.device.connect_error = None
         await coordinator.async_refresh()
     assert coordinator.last_update_success
-    errors = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    errors = [
+        r for r in caplog.records if r.levelno >= logging.WARNING and r.name.startswith("ha_taco")
+    ]
     assert len(errors) == 1 and not errors[0].exc_info
     assert "Error fetching ha_taco AA:BB:CC:DD:EE:FF data" in errors[0].getMessage()
     assert sum("recovered" in r.getMessage() for r in caplog.records) == 1
@@ -448,22 +456,45 @@ def test_the_login_status_is_not_part_of_the_link_check():
     assert status.link_check is False
 
 
-@pytest.mark.parametrize("step", ["reauth", "reconfigure"])
-async def test_reauth_and_reconfigure_abort_when_the_device_is_not_in_sight(monkeypatch, step):
-    """Rather than fail with a StopIteration."""
-    entry = types.SimpleNamespace(
-        data={"ble_config_device_address": BLE_DEVICE.address}, unique_id=BLE_DEVICE.address
-    )
+def make_flow(monkeypatch, step, entry, discovered):
     flow = ha_taco.config_flow.TacoConfigFlow()
     flow.hass = None
     monkeypatch.setattr(flow, f"_get_{step}_entry", lambda: entry)
-    monkeypatch.setattr(ble_config_flow, "async_discovered_service_info", lambda hass, connectable: [])
-    result = await getattr(flow, f"async_step_{step}")()
+    monkeypatch.setattr(
+        ble_config_flow, "async_discovered_service_info", lambda hass, connectable: discovered
+    )
+    return flow
+
+
+FLOW_ENTRY = types.SimpleNamespace(
+    data={"ble_config_device_address": BLE_DEVICE.address}, unique_id=BLE_DEVICE.address
+)
+
+
+async def test_reauth_prompts_first_and_aborts_if_the_device_is_not_in_sight(monkeypatch):
+    """Rather than fail with a StopIteration, or abort before the user is told anything."""
+    flow = make_flow(monkeypatch, "reauth", FLOW_ENTRY, [])
+    result = await flow.async_step_reauth()
+    assert result["type"] == "form" and result["step_id"] == "reauth_confirm"
+    result = await flow.async_step_reauth_confirm({})
     assert result["type"] == "abort" and result["reason"] == "no_devices_found"
 
-    info = types.SimpleNamespace(address=BLE_DEVICE.address)
-    monkeypatch.setattr(
-        ble_config_flow, "async_discovered_service_info", lambda hass, connectable: [info]
-    )
-    assert flow._discovery_info_for(entry) is info
 
+async def test_reconfigure_aborts_if_the_device_is_not_in_sight(monkeypatch):
+    flow = make_flow(monkeypatch, "reconfigure", FLOW_ENTRY, [])
+    result = await flow.async_step_reconfigure()
+    assert result["type"] == "abort" and result["reason"] == "no_devices_found"
+
+
+def test_flow_finds_the_device_by_the_address_of_the_entry(monkeypatch):
+    info = types.SimpleNamespace(address=BLE_DEVICE.address)
+    other = types.SimpleNamespace(address="11:22:33:44:55:66")
+    flow = make_flow(monkeypatch, "reauth", FLOW_ENTRY, [other, info])
+    assert flow._discovery_info_for(FLOW_ENTRY) is info
+
+    # Whatever the case, and from the unique id when the data has no address.
+    lower = types.SimpleNamespace(data={"ble_config_device_address": BLE_DEVICE.address.lower()}, unique_id=None)
+    assert flow._discovery_info_for(lower) is info
+    only_unique_id = types.SimpleNamespace(data={}, unique_id=BLE_DEVICE.address)
+    assert flow._discovery_info_for(only_unique_id) is info
+    assert flow._discovery_info_for(types.SimpleNamespace(data={}, unique_id=None)) is None

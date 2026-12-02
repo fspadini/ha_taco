@@ -205,11 +205,13 @@ async def test_dead_link_is_detected_and_reconnected(env, caplog):
     assert len(env.clients) == 1
     expire_link_check(env.coord)
     env.prepare = lambda c: c.values.__setitem__(ZONE, b"\x04")
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         data = await env.coord.poll()
     assert len(env.clients) == 2 and not zombie.is_connected
     assert data["zone"] == b"\x04" and data["index"] == b"\x07"
     assert any("stopped responding" in r.message for r in caplog.records)
+    # A reconnect that works is not a problem to report.
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 async def test_hung_read_times_out_and_reconnects(env, monkeypatch):
@@ -993,15 +995,192 @@ async def test_ping_failure_always_retries_and_only_logs_what_is_unexpected(env,
                 raise BleakCharacteristicNotFoundError(uuid)
             client.read_gatt_char = read
         env.prepare = prepare
-    with caplog.at_level(logging.ERROR, logger="src.taco_init"), pytest.raises(ConfigEntryNotReady):
+    with caplog.at_level(logging.ERROR), pytest.raises(ConfigEntryNotReady):
         await taco_init._validate_ping(env.coord)
-    logged = [r for r in caplog.records if r.name == "src.taco_init"]
-    assert bool(logged) == (kind != "unreachable")
-    assert all(r.exc_info for r in logged)
+    said = [r for r in caplog.records if r.name == "src.taco_init"]
+    tracebacks = [r for r in caplog.records if r.exc_info]
+    if kind == "unreachable":
+        assert not caplog.records                  # Home Assistant reports the retry
+    else:
+        assert len(said) == 1 and len(tracebacks) == 1   # once each, not twice
 
 
-async def test_ping_without_a_device_index_retries(env):
+async def test_ping_without_a_device_index_retries(env, caplog):
     env.coord._gatt = Gatt(services=[Service(characteristics=[])])
-    with pytest.raises(ConfigEntryNotReady, match="network device index"):
+    with caplog.at_level(logging.ERROR), pytest.raises(
+        ConfigEntryNotReady, match="network device index"
+    ):
         await taco_init._validate_ping(env.coord)
+    assert not caplog.records                      # expected, so nothing to report
 
+
+# ---- a login sequence is not interrupted by polling ---------------------------
+
+
+async def test_polling_waits_for_a_session_before_touching_the_connection(env):
+    await env.coord.poll()
+    zombie = env.clients[0]
+    zombie.read_error = BleakError("Not connected")
+    expire_link_check(env.coord)
+    async with env.coord.session_lock:             # as the write loop holds it
+        poll = asyncio.ensure_future(env.coord.poll())
+        await asyncio.sleep(0.02)
+        assert not poll.done()
+        assert zombie.is_connected and len(env.clients) == 1   # left alone meanwhile
+    await poll
+    assert len(env.clients) == 2                   # the link check ran afterwards
+
+
+async def test_write_loop_sends_its_requests_as_one_session(env, monkeypatch):
+    held = []
+    async def authenticate(password, coord):
+        held.append(coord.session_lock.locked())
+    async def select_device(coord):
+        held.append(coord.session_lock.locked())
+    monkeypatch.setattr(taco_init, "_authenticate", authenticate)
+    monkeypatch.setattr(taco_init, "_select_device", select_device)
+    original = env.coord.write
+    async def write(actions):
+        held.append(env.coord.session_lock.locked())
+        return await original(actions)
+    monkeypatch.setattr(env.coord, "write", write)
+    actions = taco_init._create_write_requests(make_runtime_data(env.coord))
+    await taco_init._send_write_requests(actions, env.coord)
+    assert held == [True, True, True]
+    assert not env.coord.session_lock.locked()
+
+
+async def test_poll_side_failure_does_not_make_the_write_loop_resend_the_password(env, monkeypatch):
+    """Polling used to drop the connection under a login, and the retry sent the password again."""
+    await env.coord.poll()
+    a = env.clients[0]
+    a.values[taco_init._DEVICE_STATUS_UUID] = b"\x00\x02"       # authenticated
+    a.values[taco_init._NETWORK_DEVICE_INDEX_UUID] = b"\x01"
+    gatt = env.coord._gatt.services[0].characteristics
+    from src.taco_gatt_read_transform import read_device_status_transform
+    gatt.append(Characteristic(uuid=taco_init._DEVICE_STATUS_UUID, properties=[Property.READ],
+                               read_transform=read_device_status_transform))
+    gatt.append(Characteristic(uuid=taco_init._NETWORK_DEVICE_INDEX_UUID, properties=[Property.READ],
+                               read_transform=lambda b: ReadResult("device_index", bytes(b))))
+
+    passwords = []
+    in_login = asyncio.Event()
+    carry_on = asyncio.Event()
+    original_write = a.write_gatt_char
+    async def write(uuid, data):
+        await original_write(uuid, data)
+    a.write_gatt_char = write
+    original_authenticate = taco_init._authenticate
+    async def authenticate(password, coord):
+        passwords.append(1)
+        in_login.set()
+        await carry_on.wait()                      # the login takes a moment
+        return await original_authenticate(password, coord)
+    monkeypatch.setattr(taco_init, "_authenticate", authenticate)
+
+    state, runtime_data = {}, make_runtime_data(env.coord)
+    tick = asyncio.ensure_future(taco_init._loop(state, runtime_data))
+    await in_login.wait()
+    # Meanwhile the link check finds the zone reads too slow, which used to
+    # drop the connection right here.
+    a.hang_reads = True
+    monkeypatch.setattr(mod, "LINK_CHECK_TIMEOUT", mod.timedelta(seconds=0.05))
+    expire_link_check(env.coord)
+    poll = asyncio.ensure_future(env.coord.poll())
+    await asyncio.sleep(0.02)
+    assert a.is_connected
+    a.hang_reads = False
+    carry_on.set()
+    await tick
+    await poll
+    assert passwords == [1] and taco_init._FAILURES_KEY not in state
+
+
+# ---- more on telling the link from a bug --------------------------------------
+
+
+async def test_link_dropping_during_setup_does_not_back_off(env):
+    def prepare(client):
+        if len(env.clients) > 0:
+            return
+        async def read(uuid):
+            client.drop_link()
+            raise BleakError("Disconnected")
+        client.read_gatt_char = read
+    env.prepare = prepare
+    with pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    assert env.coord._setup_retry_delay == 0
+    assert (await env.coord.poll())["zone"] == b"\x00"    # right away, no waiting
+
+
+async def test_whatever_a_disconnected_client_raises_is_a_link_error(env, caplog):
+    """Home Assistant's client raises AttributeError once it has given up on its adapter."""
+    def prepare(client):
+        async def read(uuid):
+            client.is_connected = False
+            raise AttributeError("'NoneType' object has no attribute 'services'")
+        client.read_gatt_char = read
+    env.prepare = prepare
+    with caplog.at_level(logging.WARNING), pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    assert not caplog.records
+
+    connected = FakeClient(lambda client: None, [])
+    async def bug():
+        raise AttributeError("a real bug")
+    with pytest.raises(AttributeError):            # on a live link it stays a bug
+        await mod._request(connected, bug())
+
+
+async def test_real_client_raises_not_found_before_sending_anything():
+    """The password is only resent after a NotConnectedError, which relies on this.
+
+    A read or write on a client whose services are gone (as after a
+    disconnect) must fail before the request reaches the backend. Checked
+    against Home Assistant's real client class, with a stand in backend.
+    """
+    wrappers = pytest.importorskip("habluetooth.wrappers")
+    from bleak.backends.service import BleakGATTServiceCollection
+
+    class Backend:
+        def __init__(self):
+            self.services = BleakGATTServiceCollection()   # forgotten, as after a disconnect
+            self.is_connected = False
+            self.calls = []
+        async def write_gatt_char(self, *args, **kwargs):
+            self.calls.append(args)
+        async def read_gatt_char(self, *args, **kwargs):
+            self.calls.append(args)
+
+    client = wrappers.HaBleakClientWrapper.__new__(wrappers.HaBleakClientWrapper)
+    client._backend = Backend()
+    uuid = "38f63149-02b6-403c-810c-7e1253f474eb"
+    with pytest.raises(mod.NotConnectedError):
+        await mod._request(client, client.write_gatt_char(uuid, b"password"))
+    with pytest.raises(mod.NotConnectedError):
+        await mod._request(client, client.read_gatt_char(uuid))
+    assert client._backend.calls == []
+
+
+# ---- what poll reports once closed --------------------------------------------
+
+
+async def test_recovered_polls_end_quietly_at_shutdown(env):
+    env.connect_error = BleakError("unreachable")
+    with pytest.raises(UpdateFailed):
+        await env.coord.poll()
+    env.connect_error = None
+    await env.coord.poll()                         # recovered, so no longer "failing"
+    await env.coord.shutdown()
+    assert await env.coord.poll() == {}
+
+
+async def test_bug_after_shutdown_is_still_raised(env, monkeypatch):
+    await env.coord.poll()
+    await env.coord.shutdown()
+    async def bug():
+        raise ValueError("a real bug")
+    monkeypatch.setattr(env.coord, "_poll", bug)
+    with pytest.raises(ValueError):
+        await env.coord.poll()
